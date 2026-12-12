@@ -75,10 +75,13 @@ MAX_ITEMS = 8
 MAX_CVE_PER_ITEM = 3       # 한 항목에 표시할 대표 CVE 수
 DEDUP_RATIO = 0.82
 
-# 2026-08-18: gemini-2.0-flash 종료(404) 확인 후 제거, 3.6 Flash(GA) 계열로 갱신.
-# 이 리스트는 '자동감지 실패 시 안전망'. 정상 경로는 아래 discover_latest_flash_models()가
-# Google API에서 그때그때 최신 Flash 모델을 자동으로 찾아 이 리스트 앞에 붙여준다.
-FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-flash-latest"]
+# 무료 Gemini 모델 허용 목록 및 호출 우선순위
+# 공식 무료 API 정책 확인: 2026-12-12
+FALLBACK_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+]
 
 # 이번 실행에서 실제 요약에 성공한 모델명을 기록(로그 + 브리핑 하단 표기용)
 LAST_SUCCESS_MODEL = {"name": None}
@@ -391,12 +394,11 @@ def discover_latest_flash_models():
 
 
 def get_gemini_model_list():
-    """자동감지 결과를 앞에 붙이고 FALLBACK_MODELS로 안전망(중복 제거)."""
-    seen, models = set(), []
-    for m in discover_latest_flash_models() + FALLBACK_MODELS:
-        if m not in seen:
-            seen.add(m)
-            models.append(m)
+    """무료 지원이 확인된 모델만 우선순위에 따라 호출한다."""
+    models = list(dict.fromkeys(FALLBACK_MODELS))
+
+    print(f"Gemini 무료 모델 호출 순서: {models}")
+
     return models
 
 
@@ -659,62 +661,152 @@ summary/principle/action은 각각 1~2문장. 마크다운 기호(*, **, #, _) �
 원자료:
 """
 
+# ── Gemini API 보안 호출 및 자동 폴백 ──────────────────
 
-def _call_gemini(model, payload, use_json_mime=True):
-    api_key = os.environ["GEMINI_API_KEY"]
-    url = (f"https://generativelanguage.googleapis.com/v1beta/"
-           f"models/{model}:generateContent?key={api_key}")
-    body = {"contents": [{"parts": [{"text": PROMPT + payload}]}]}
-    if use_json_mime:
-        body["generationConfig"] = {"response_mime_type": "application/json"}
-    r = requests.post(url, json=body, timeout=180)
-    if r.status_code == 429:
-        raise QuotaError()                       # 한도 → 재시도 금지
-    if r.status_code in RETRYABLE_STATUS:
-        raise requests.exceptions.HTTPError(f"{r.status_code} 일시 오류")
-    if r.status_code == 400 and use_json_mime:
-        raise ValueError("400-json-mime")
-    r.raise_for_status()
-    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+class GeminiAPIError(Exception):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Gemini HTTP {status}")
 
 
-class QuotaError(Exception):
-    pass
+def _call_gemini(model, payload):
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+
+    if not api_key:
+        raise GeminiAPIError(401)
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/"
+        f"models/{model}:generateContent"
+    )
+
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
+
+    body = {
+        "systemInstruction": {
+            "parts": [{"text": PROMPT}]
+        },
+        "contents": [
+            {"parts": [{"text": payload}]}
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json"
+        },
+    }
+
+    response = requests.post(
+        url,
+        headers=headers,
+        json=body,
+        timeout=(10, 120),
+        allow_redirects=False,
+    )
+
+    if response.status_code != 200:
+        raise GeminiAPIError(response.status_code)
+
+    data = response.json()
+    candidates = data.get("candidates", [])
+
+    if not candidates:
+        raise ValueError("Gemini 응답 없음")
+
+    candidate = candidates[0]
+
+    if candidate.get("finishReason") != "STOP":
+        raise ValueError("Gemini 응답 미완료")
+
+    parts = candidate.get("content", {}).get("parts", [])
+
+    result = "".join(
+        part.get("text", "")
+        for part in parts
+        if not part.get("thought", False)
+    ).strip()
+
+    if not result:
+        raise ValueError("Gemini 텍스트 응답 없음")
+
+    return result
 
 
 def summarize(items):
-    slim = [{k: it[k] for k in ("source", "title", "content", "content_type", "published", "link") if k in it}
-            for it in items]
-    payload = json.dumps(slim, ensure_ascii=False, indent=2)
-    for model in get_gemini_model_list():
-        use_json = True
-        attempt = 0
-        while attempt <= MAX_RETRIES_503:
-            try:
-                raw = _call_gemini(model, payload, use_json_mime=use_json)
-                if parse_digest(raw):
-                    print(f"[{model}] ✅ 성공 — 이번 브리핑은 이 모델로 생성됨")
-                    LAST_SUCCESS_MODEL["name"] = model
-                    return raw
-                print(f"[{model}] JSON 파싱 실패 → 재요청")
-                attempt += 1
-                continue
-            except QuotaError:
-                print(f"[{model}] 429 한도 → 재시도 없이 다음 모델")
-                break                              # 즉시 다음 모델
-            except ValueError:
-                print(f"[{model}] json_mime 미지원 → 옵션 제거 재시도")
-                use_json = False
-                continue
-            except requests.exceptions.RequestException as e:
-                wait = (2 ** attempt) * 5
-                print(f"[{model}] 일시 오류({e}) → {wait}s 후 재시도")
-                time.sleep(wait)
-                attempt += 1
-        # 다음 모델로
-    print("모든 모델 실패 → 요약 생략 모드")
-    return None
+    LAST_SUCCESS_MODEL["name"] = None
 
+    allowed_fields = (
+        "source", "title", "content",
+        "content_type", "published", "link"
+    )
+
+    slim = [
+        {k: it[k] for k in allowed_fields if k in it}
+        for it in items
+    ]
+
+    payload = json.dumps(
+        slim,
+        ensure_ascii=False
+    )
+
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        print("Gemini API 키 없음 → 요약 생략")
+        return None
+
+    for model in get_gemini_model_list():
+
+        for attempt in range(MAX_RETRIES_503 + 1):
+
+            try:
+                raw = _call_gemini(model, payload)
+                data = parse_digest(raw)
+
+                if (
+                    isinstance(data, dict)
+                    and isinstance(data.get("items"), list)
+                    and data["items"]
+                    and all(
+                        isinstance(item, dict)
+                        for item in data["items"]
+                    )
+                ):
+                    LAST_SUCCESS_MODEL["name"] = model
+                    print(f"[{model}] 요약 성공")
+                    return raw
+
+                print(f"[{model}] JSON 검증 실패")
+                break
+
+            except GeminiAPIError as e:
+                status = e.status
+
+                print(f"[{model}] HTTP {status}")
+
+                if status == 401:
+                    print("API 인증 실패 → 요약 생략")
+                    return None
+
+                if status not in RETRYABLE_STATUS:
+                    break
+
+            except requests.exceptions.RequestException:
+                print(f"[{model}] 네트워크 오류")
+
+            except (ValueError, KeyError, TypeError, AttributeError):
+                print(f"[{model}] 응답 형식 오류")
+                break
+
+            if attempt < MAX_RETRIES_503:
+                delay = 5 * (2 ** attempt)
+                print(f"[{model}] {delay}초 후 재시도")
+                time.sleep(delay)
+
+        print(f"[{model}] 다음 무료 모델로 전환")
+
+    print("모든 Gemini 모델 실패 → 요약 생략 모드")
+    return None
 
 def parse_digest(raw):
     if not raw:
