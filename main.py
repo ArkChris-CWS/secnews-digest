@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """보안 아침 브리핑 봇 — v14 개발판.
-기존 v13 및 Gemini 개선 커밋 d4cb2a5 기반.
+커밋 f6af989 기반: 수집 주소, 위험도 선별, CVE별 공식 정보 표시 개선.
 기사 ID 연결, 링크 검사, 안전한 외부 요청, 출력 검증 및 오류 로그 보호.
 아직 장기 중복 이력, 스케줄 복구, 전체 라이브 검증 전이다.
 """
@@ -28,9 +28,10 @@ FEEDS = {
     "BleepingComputer":  ("https://www.bleepingcomputer.com/feed/", True),
     "Krebs on Security": ("https://krebsonsecurity.com/feed/", True),
     "The Record":        ("https://therecord.media/feed/", True),
-    "보안뉴스":          ("https://www.boannews.com/media/news_rss.xml", True),
+    "보안뉴스":          ("https://www.boannews.com/rss/allArticle.xml", True),
     "CISA Advisories":   ("https://www.cisa.gov/cybersecurity-advisories/all.xml", True),
     "KISA 보안공지":     ("https://www.boho.or.kr/kr/rss.do?bbsId=B0000133", False),
+    "PortSwigger Research": ("https://portswigger.net/research/rss", True),
 }
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -40,7 +41,10 @@ NVD_CACHE_FILE = "nvd_cache.json"
 NVD_CACHE_TTL = 24 * 3600
 
 HOURS = 24
-MAX_CANDIDATES_RSS = 14
+MAX_CANDIDATES_RSS = 24
+MAX_PER_SOURCE = 5
+MAX_NVD_LOOKUPS = 16
+NVD_BUDGET = 180
 ARTICLE_CHARS = 4000
 MAX_ITEMS = 8
 MAX_CVE_PER_ITEM = 3       # 한 항목에 표시할 대표 CVE 수
@@ -62,7 +66,7 @@ MAX_RETRIES_503 = 2        # 503/타임아웃만 짧게 재시도(429는 재시�
 RETRYABLE_STATUS = (500, 502, 503, 504)   # 429 제외!
 
 UA = {"User-Agent": "Mozilla/5.0 (compatible; secnews-digest/4.0)"}
-CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.I)
+CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.I)
 TG_LIMIT = 3500
 
 # 원문에 'PoC 언급(미확인)/익스플로잇 존재'가 명시됐는지 탐지(코드 기반, 환각 없음)
@@ -187,6 +191,7 @@ ARTICLE_HOSTS = {
     "CISA Advisories": {"www.cisa.gov", "cisa.gov"},
     "KISA 보안공지": {"www.boho.or.kr", "boho.or.kr", "www.kisa.or.kr", "kisa.or.kr"},
     "CISA KEV (실제 악용중)": {"nvd.nist.gov"},
+    "PortSwigger Research": {"portswigger.net", "www.portswigger.net"},
 }
 FEED_BRIDGES = {"The Hacker News": {"feeds.feedburner.com", "feedproxy.google.com"}}
 TRACKING_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid"}
@@ -297,7 +302,7 @@ def collect_rss_candidates():
     for src, (url, verified) in FEEDS.items():
         try:
             feed_hosts = ARTICLE_HOSTS.get(src, set()) | FEED_BRIDGES.get(src, set()) | {urlsplit(url).hostname}
-            _, xml = bounded_fetch(url, feed_hosts, feed_hosts, {
+            feed_url, xml = bounded_fetch(url, feed_hosts, feed_hosts, {
                 "application/rss+xml", "application/atom+xml", "application/xml", "text/xml", "text/plain"
             })
             if not xml:
@@ -316,7 +321,7 @@ def collect_rss_candidates():
                         "source": src,
                         "title": _clean(e.get("title", "")),
                         "summary": _clean(e.get("summary", ""))[:600],
-                        "link": e.get("link", ""),
+                        "link": urljoin(feed_url, e.get("link", "")) if e.get("link") else "",
                         "published": dt.strftime("%Y-%m-%d"),
                         "dt": dt,
                     })
@@ -330,33 +335,42 @@ def collect_rss_candidates():
     if skip:
         print("RSS 스킵(미검증):", " | ".join(skip))
     cands.sort(key=lambda x: x["dt"], reverse=True)
-    return dedup_candidates(cands[:MAX_CANDIDATES_RSS])
+    # Balance sources before fetching article bodies; avoid one busy feed monopolizing the list.
+    chosen, counts = [], {}
+    for item in dedup_candidates(cands):
+        src = item["source"]
+        if counts.get(src, 0) >= MAX_PER_SOURCE:
+            continue
+        chosen.append(item)
+        counts[src] = counts.get(src, 0) + 1
+        if len(chosen) >= MAX_CANDIDATES_RSS:
+            break
+    return chosen
 
 
 def dedup_candidates(cands):
-    """같은 CVE 포함 OR 제목 유사도≥0.82면 병합."""
-    def _cves_of(x):
-        return {m.upper() for m in CVE_RE.findall(
-            x.get("title", "") + " " + x.get("summary", "") + " " + x.get("content", ""))}
+    """Only merge exact URLs, or near-identical titles with equal CVE sets.
+    Preserve separate reports (especially KEV additions) rather than lose facts.
+    """
+    def cves(x):
+        return set(CVE_RE.findall((x.get("title", "") + " " + x.get("summary", "") + " " + x.get("content", "")).upper()))
     kept = []
-    for c in cands:
-        nt = _norm_title(c["title"])
-        c_cves = _cves_of(c)
-        dup = False
-        for k in kept:
-            k_cves = k.setdefault("_cves", _cves_of(k))
-            same_cve = bool(c_cves & k_cves)
-            sim = difflib.SequenceMatcher(None, nt, _norm_title(k["title"])).ratio()
-            if same_cve or sim >= DEDUP_RATIO:
-                k.setdefault("also", []).append(c["source"])
-                dup = True
+    for item in cands:
+        title = _norm_title(item.get("title", ""))
+        ids = cves(item)
+        duplicate = False
+        for other in kept:
+            if item.get("link") and item["link"] == other.get("link"):
+                duplicate = True
+            elif (item.get("content_type") != "kev" and other.get("content_type") != "kev"
+                  and len(title) >= 20 and ids == cves(other)
+                  and difflib.SequenceMatcher(None, title, _norm_title(other.get("title", ""))).ratio() >= 0.94):
+                duplicate = True
+            if duplicate:
+                other.setdefault("also", []).append(item["source"])
                 break
-        if not dup:
-            kept.append(c)
-    for k in kept:
-        k.pop("_cves", None)
-    if len(kept) != len(cands):
-        print(f"기사 중복 병합: {len(cands)} → {len(kept)}")
+        if not duplicate:
+            kept.append(item)
     return kept
 
 
@@ -568,77 +582,66 @@ def get_gemini_model_list():
 def nvd_lookup(cve, cache):
     if cve in cache:
         return cache[cve]
-    result = None
     try:
         headers = dict(UA)
-        key = os.environ.get("NVD_API_KEY")
+        key = os.environ.get("NVD_API_KEY", "").strip()
         if key:
             headers["apiKey"] = key
-        r = requests.get(NVD_API, params={"cveId": cve}, headers=headers, timeout=(5, 25), allow_redirects=False)
-        if r.status_code == 200:
-            vulns = r.json().get("vulnerabilities", [])
-            if vulns:
-                obj = vulns[0]["cve"]
-                metrics = obj.get("metrics", {})
-                score, sev = None, ""
-                for mk in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
-                    if metrics.get(mk):
-                        cd = metrics[mk][0]["cvssData"]
-                        score = cd.get("baseScore")
-                        sev = (cd.get("baseSeverity") or metrics[mk][0].get("baseSeverity") or "").title()
-                        break
-                cwe = ""
-                for w in obj.get("weaknesses", []):
-                    for d in w.get("description", []):
-                        if d.get("value", "").startswith("CWE-"):
-                            cwe = d["value"]
-                            break
-                    if cwe:
-                        break
-                # CPE에서 벤더/제품(대표 1개) + 영향 버전 범위
-                product, version = "", ""
-                try:
-                    for cfg in obj.get("configurations", []):
-                        for node in cfg.get("nodes", []):
-                            for m in node.get("cpeMatch", []):
-                                if m.get("vulnerable") is not True:
-                                    continue
-                                parts = m.get("criteria", "").split(":")
-                                if len(parts) > 5 and parts[3] != "*":
-                                    if not product:
-                                        vend = parts[3].replace("_", " ").title()
-                                        prod = parts[4].replace("_", " ").title()
-                                        product = f"{vend} {prod}".strip()
-                                    # 버전 범위(가장 정보량 많은 첫 매치)
-                                    if not version:
-                                        ee = m.get("versionEndExcluding")
-                                        ei = m.get("versionEndIncluding")
-                                        si = m.get("versionStartIncluding")
-                                        se = m.get("versionStartExcluding")
-                                        cpe_ver = parts[5] if len(parts) > 5 else "*"
-                                        if ee:
-                                            version = f"< {ee}" + (f" (≥{si})" if si else "")
-                                        elif ei:
-                                            version = f"≤ {ei}" + (f" (≥{si})" if si else "")
-                                        elif si or se:
-                                            version = (f"≥ {si}" if si else f"> {se}")
-                                        elif cpe_ver not in ("*", "-"):
-                                            version = cpe_ver
-                                    break
-                            if product and version:
-                                break
-                        if product and version:
-                            break
-                except Exception:
-                    pass
-                result = {"score": score, "severity": sev, "cwe": cwe, "product": product,
-                          "version": version, "in_nvd": True}
-        elif r.status_code == 404:
-            result = {"in_nvd": False}
-    except Exception:
-        pass
-    cache[cve] = result
-    return result
+        r = requests.get(NVD_API, params={"cveId": cve}, headers=headers,
+                         timeout=(5, 15), allow_redirects=False)
+        if r.status_code != 200:
+            print(f"NVD {cve}: HTTP {r.status_code}")
+            return None
+        vulns = r.json().get("vulnerabilities", [])
+        obj = next((v["cve"] for v in vulns if v.get("cve", {}).get("id") == cve), None)
+        if not obj or obj.get("vulnStatus", "").lower() == "rejected":
+            return None
+        result = {"in_nvd": True, "score": None, "severity": "", "cwe": "", "product": "", "version": ""}
+        metrics = obj.get("metrics", {})
+        for mk in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+            # Version first, then primary assessment, then deterministic source ordering.
+            rows = sorted(metrics.get(mk, []), key=lambda v: (v.get("type") != "Primary", v.get("source", "")))
+            for row in rows:
+                cd = row.get("cvssData", {})
+                score = cd.get("baseScore")
+                if isinstance(score, (int, float)) and not isinstance(score, bool) and 0 <= score <= 10:
+                    result.update(score=score, severity=(cd.get("baseSeverity") or row.get("baseSeverity") or "").title(),
+                                  cvss_version=cd.get("version", ""), cvss_source=row.get("source", ""))
+                    break
+            if result["score"] is not None:
+                break
+        for w in obj.get("weaknesses", []):
+            for d in w.get("description", []):
+                if re.fullmatch(r"CWE-\d+", d.get("value", "")):
+                    result["cwe"] = d["value"]
+                    break
+            if result["cwe"]:
+                break
+        # CPE product and version must come from the same vulnerable match.
+        pairs = []
+        for cfg in obj.get("configurations", []):
+            for node in cfg.get("nodes", []):
+                if cfg.get("negate") or node.get("negate"):
+                    continue
+                for m in node.get("cpeMatch", []):
+                    parts = re.split(r"(?<!\\):", m.get("criteria", ""))
+                    if m.get("vulnerable") is not True or len(parts) != 13 or parts[:2] != ["cpe", "2.3"]:
+                        continue
+                    if parts[3] in ("*", "-") or parts[4] in ("*", "-"):
+                        continue
+                    product = " ".join(x.replace("_", " ") for x in parts[3:5])
+                    bounds = [f"{symbol} {m[k]}" for k, symbol in (("versionStartIncluding", "≥"), ("versionStartExcluding", ">"), ("versionEndIncluding", "≤"), ("versionEndExcluding", "<")) if m.get(k)]
+                    version = " / ".join(bounds) if bounds else (parts[5] if parts[5] not in ("*", "-") else "")
+                    pairs.append((product, version))
+        pairs = list(dict.fromkeys(pairs))
+        if pairs:
+            result["product"], result["version"] = pairs[0]
+            result["product_pairs"] = pairs[:4]
+        cache[cve] = result
+        return result
+    except (requests.exceptions.RequestException, ValueError, TypeError, KeyError, AttributeError):
+        print(f"NVD {cve}: 조회 실패")
+        return None
 
 
 def epss_lookup_bulk(cves):
@@ -652,9 +655,11 @@ def epss_lookup_bulk(cves):
         out = {}
         for d in r.json().get("data", []):
             try:
-                pct = float(d.get("epss", 0)) * 100
-                perc = float(d.get("percentile", 0)) * 100
-                out[d.get("cve", "").upper()] = (f"{pct:.1f}%", f"{perc:.0f}퍼센타일")
+                cid = d.get("cve", "").upper()
+                pct = float(d["epss"]) * 100
+                perc = float(d["percentile"]) * 100
+                if cid in cves and 0 <= pct <= 100 and 0 <= perc <= 100:
+                    out[cid] = (f"{pct:.2f}%", f"{perc:.2f}퍼센타일")
             except Exception:
                 pass
         return out
@@ -665,7 +670,9 @@ def epss_lookup_bulk(cves):
 def enrich_cve_facts(items, kev_meta):
     per_item, all_cves = [], set()
     for it in items:
-        found = sorted({m.upper() for m in CVE_RE.findall(f"{it.get('title','')} {it.get('content','')}")})
+        title_ids = set(CVE_RE.findall(it.get("title", "").upper()))
+        found = sorted(title_ids | set(CVE_RE.findall(it.get("content", "").upper())),
+                       key=lambda c: (c not in kev_meta, c not in title_ids, c))
         per_item.append(found)
         all_cves.update(found)
     if not all_cves:
@@ -674,26 +681,41 @@ def enrich_cve_facts(items, kev_meta):
 
     epss = epss_lookup_bulk(all_cves)
     cache = _load_cache()
-    miss = [c for c in sorted(all_cves) if c not in cache]
-    for i, cve in enumerate(miss):
+    cache = {k: v for k, v in cache.items() if isinstance(v, dict) and v.get("in_nvd") is True}
+    title_ids = {c for it in items for c in CVE_RE.findall(it.get("title", "").upper())}
+    miss = sorted(all_cves - cache.keys(), key=lambda c: (c not in kev_meta, c not in title_ids, c))
+    deadline = time.monotonic() + NVD_BUDGET
+    queried = 0
+    for cve in miss[:MAX_NVD_LOOKUPS]:
+        if time.monotonic() + 20 > deadline:
+            break
+        if queried:
+            time.sleep(6.1)
         nvd_lookup(cve, cache)
-        if i < len(miss) - 1:
-            time.sleep(0.8)
+        queried += 1
     _save_cache(cache)
+    if queried < len(miss):
+        print(f"NVD 조회 예산 제한: {queried}/{len(miss)}; 미조회 점수는 미확인")
 
     for it, cves in zip(items, per_item):
-        cves = cves[:MAX_CVE_PER_ITEM + 5]  # 너무 많으면 뒤에서 자름
+        total_cves = len(cves)
+        cves = cves[:MAX_CVE_PER_ITEM + 5]
         recs = []
         cls_set, cwe_disp, prod_set, ver_set = [], [], [], []
         kev_added, ransomware, cwe_top25 = "", False, False
         for cve in cves:
             nv = cache.get(cve) or {}
             rec = {"cve": cve, "in_nvd": nv.get("in_nvd", None),
-                   "score": nv.get("score"), "severity": nv.get("severity", "")}
+                   "score": nv.get("score"), "severity": nv.get("severity", ""),
+                   "cvss_version": nv.get("cvss_version", ""), "cvss_source": nv.get("cvss_source", ""),
+                   "product": nv.get("product", ""), "version": nv.get("version", ""),
+                   "product_pairs": nv.get("product_pairs", []), "cwe": nv.get("cwe", "")}
             if cve in epss:
                 rec["epss"], rec["percentile"] = epss[cve]
             if cve in kev_meta:
                 rec["kev"] = True
+                rec["ransomware"] = bool(kev_meta[cve]["ransomware"])
+                rec["kev_added"] = kev_meta[cve]["added"]
                 kev_added = kev_added or kev_meta[cve]["added"]
                 ransomware = ransomware or kev_meta[cve]["ransomware"]
             if nv.get("cwe"):
@@ -709,8 +731,9 @@ def enrich_cve_facts(items, kev_meta):
             if nv.get("version"):
                 ver_set.append(nv["version"])
             recs.append(rec)
+        recs.sort(key=lambda r: (-int(bool(r.get("kev"))), -(r["score"] if r.get("score") is not None else -1)))
         it["_cve_recs"] = recs
-        it["_total_cves"] = len(set(cves))
+        it["_total_cves"] = total_cves
         if cls_set:
             it["_cwe_class"] = " / ".join(dict.fromkeys(cls_set))
         if cwe_disp:
@@ -793,7 +816,7 @@ PROMPT = """너는 모의해킹 및 정보보안 실무자를 위한 한국어 �
 CVSS, EPSS, CWE, KEV, 원본 제목, 게시일, URL은 Python에서 처리한다.
 URL, 신규 CVE, 패치 버전, 수치를 임의로 생성하지 않는다.
 기사별 article_id를 그대로 반환하고 서로 다른 기사 사실을 섞지 않는다.
-긴급 보안 권고, 실제 악용, 신규 취약점 및 기술 연구를 우선하여 최대 8개를 선별한다.
+입력의 모든 기사 ID를 정확히 한 번씩 반환한다. Python이 이미 위험도 기준으로 선별하였다.
 한국어로 작성하고 기술용어는 영문 병기 가능하다. HTML 및 마크다운은 금지한다.
 summary는 핵심 1~2문장, principle은 발생 원리, impact_extra는 영향과 악용 조건,
 action은 원문에 명시된 대응이다. ioc와 attack은 근거 없으면 빈 문자열이다.
@@ -994,7 +1017,7 @@ def valid_digest(data, allowed_ids):
         if aid not in allowed_ids or aid in seen or not row.get("summary", "").strip():
             return False
         seen.add(aid)
-    return True
+    return seen == allowed_ids
 
 
 def parse_digest(raw):
@@ -1093,44 +1116,45 @@ def _has_poc(it):
     return bool(it.get("_poc_mentioned"))
 
 
-def risk_level(it):
-    """
-    공식 데이터 기반 위험도(균형 가중치). KEV(실제 악용)를 가장 무겁게.
-      KEV +5 / 랜섬웨어 +2 / PoC 단순 언급은 점수 제외
-      / CVSS≥9 +3, ≥7 +2, ≥4 +1 / EPSS 백분위 ≥95 +2, ≥90 +1
-    합계 → 매우 높음(7+) / 높음(5-6) / 보통(3-4) / 낮음(1-2)
-    KEV 단독(5)=높음 보장. 반환: (라벨, 이모지, 점수) | None(근거 없음)
-    """
-    score = 0
-    if _is_kev(it):
-        score += 5          # 실제 악용이 가장 중요
-    if it.get("_ransomware"):
-        score += 2
-    cvss = _max_score(it)
-    if cvss >= 9.0:
-        score += 3          # Critical 단독도 '보통' 이상
-    elif cvss >= 7.0:
-        score += 2          # High
-    elif cvss >= 4.0:
-        score += 1          # Medium
-    perc = _max_percentile(it)
-    if perc >= 95:
-        score += 2
-    elif perc >= 90:
-        score += 1
-    # 평가할 근거(공식 데이터)가 전혀 없으면 표시 안 함
-    if cvss < 0 and not _is_kev(it) and perc < 0:
+def _record_risk(r):
+    score = r.get("score")
+    match = re.match(r"([\d.]+)", r.get("percentile", "") or "")
+    perc = float(match.group(1)) if match else None
+    if score is None and perc is None and not r.get("kev"):
         return None
-    # 임계값: KEV 단독(5)이 '높음' 보장. 매우높음 7+/높음 5-6/보통 3-4/낮음 1-2
+    points = (5 if r.get("kev") else 0) + (2 if r.get("ransomware") else 0)
+    if score is not None:
+        points += 3 if score >= 9 else 2 if score >= 7 else 1 if score >= 4 else 0
+    if perc is not None:
+        points += 2 if perc >= 95 else 1 if perc >= 90 else 0
+    return points
+
+
+def risk_level(it):
+    """Editorial priority, not an official score. Never combine different CVEs."""
+    values = [v for r in it.get("_cve_recs", []) if (v := _record_risk(r)) is not None]
+    if not values:
+        return None
+    score = max(values)
     if score >= 7:
-        return ("매우 높음", "\U0001f534", score)
-    if score >= 5:
-        return ("높음", "\U0001f7e0", score)
-    if score >= 3:
-        return ("보통", "\U0001f7e1", score)
-    return ("낮음", "\U0001f7e2", score)
+        return ("매우 높음", "🔴", score)
+    if score >= 5 or _is_kev(it) or _max_score(it) >= 9:
+        return ("높음", "🟠", score)
+    if score >= 2:
+        return ("보통", "🟡", score)
+    return ("낮음", "🟢", score)
 
 
+def rank_key(it):
+    # Actual exploitation first; then Critical; then other verified indicators; then research.
+    level = risk_level(it)
+    return (-int(_is_kev(it)), -int(_max_score(it) >= 9),
+            -(level[2] if level else -1), -_max_score(it),
+            -int(it.get("source_name", it.get("source")) == "PortSwigger Research"))
+
+
+def select_news(items):
+    return sorted(items, key=rank_key)[:MAX_ITEMS]
 
 
 def _is_supply(it):
@@ -1189,11 +1213,20 @@ def _cve_line(it):
         if r.get("in_nvd") is False:
             seg.append("NVD 분석 대기")
         elif r.get("score") is not None:
-            seg.append(f"CVSS {r['score']} {_sev_icon(r.get('severity'))}")
+            ver = _esc(r.get("cvss_version", ""))
+            src = _esc(r.get("cvss_source", ""))
+            seg.append(f"CVSS {ver}: {r['score']} {_sev_icon(r.get('severity'))}" + (f" ({src})" if src else ""))
+        else:
+            seg.append("CVSS 미확인")
         if r.get("epss"):
             seg.append(f"EPSS {r['epss']}·{r.get('percentile','')}")
         if r.get("kev"):
             seg.append("\U0001f534KEV")
+        pairs = r.get("product_pairs") or ([(r["product"], r.get("version", ""))] if r.get("product") else [])
+        if pairs:
+            seg.append("대표 영향 제품: " + "; ".join(_esc(p + (" " + v if v else " (버전 미확인)")) for p, v in pairs[:2]))
+        if r.get("cwe"):
+            seg.append(_esc(r["cwe"]))
         out.append(" · ".join(seg))
     extra = it.get("_total_cves", 0) - MAX_CVE_PER_ITEM
     tail = f"  (+{extra} more)" if extra > 0 else ""
@@ -1214,25 +1247,11 @@ def _item_block(idx, it):
         label, emoji, _sc = rl
         lines.append(f"\U0001f525 <b>우선순위</b>: {emoji} {label}")
 
-    # 운영 영역
-    sc = _max_score(it)
-    if sc >= 0:
-        # 대표 심각도(최고 점수)
-        sev = ""
-        for r in it.get("_cve_recs", []):
-            if r.get("score") == sc:
-                sev = r.get("severity", "")
-                break
-        lines.append(f"{_sev_icon(sev)} <b>심각도</b>: {_esc(sev)} (CVSS {sc}) <i>(NVD)</i>")
-    cls = it.get("_cwe_class") or it.get("category")
-    if cls and _esc(cls) not in _BLANK:
-        lines.append(f"\U0001f3f7 <b>분류</b>: {_esc(cls)}")
-    if it.get("_products"):
-        prod = ', '.join(it['_products'][:4])
-        line = f"\U0001f3af <b>영향 제품</b>: {_esc(prod)}"
-        if it.get("_versions"):
-            line += " " + _esc(it['_versions'][0]) + " <i>(영향 버전)</i>"
-        lines.append(line)
+    if not rl:
+        lines.append("⚪ <b>우선순위</b>: 미평가 (공식 지표 부족)")
+    cls = it.get("_cwe_class")
+    if cls:
+        lines.append(f"🏷 <b>분류</b>: {_esc(cls)}")
     if it.get("_asset"):   # 영향 자산 유형(코드 매핑) — "우리 환경에 해당?" 빠른 판단
         asset_line = f"\U0001f5a5\ufe0f <b>영향 자산</b>: {_esc(it['_asset'])}"
         if _is_external(it):
@@ -1253,7 +1272,7 @@ def _item_block(idx, it):
     if cve_line:
         lines.append("\U0001f522 <b>CVE</b>:\n" + cve_line)
     if it.get("_cwe_top25"):
-        lines.append("\u26a0\ufe0f <b>CWE Top 25</b> 포함")
+        lines.append("\u26a0\ufe0f <b>CWE Top 25 (2024)</b> 포함")
     if it.get("summary"):
         lines.append(f"\U0001f4cc <b>핵심</b>: {_esc(it['summary'])}")
     if it.get("impact_extra") and _esc(it["impact_extra"]) not in _BLANK:
@@ -1292,126 +1311,36 @@ def _item_block(idx, it):
 
 
 def format_blocks(data, today):
-    items = data.get("items", [])[:MAX_ITEMS]
-    groups = {k: [] for k, _ in GROUPS}
-    for it in items:
-        groups[_group_of(it)].append(it)
-
-    def sk(it):
-        rl = risk_level(it)
-        rscore = rl[2] if rl else -1
-        return (0 if _is_kev(it) else 1, -rscore, -_max_score(it))
-    for g in groups:
-        groups[g].sort(key=sk)
-    ordered = sum((groups[k] for k, _ in GROUPS), [])
-
-    # 통계
-    n_kev = sum(1 for it in ordered if _is_kev(it))
-    n_crit = sum(1 for it in ordered if _max_score(it) >= 9.0)
-    n_supply = len(groups["supply"])
-    n_ransom = sum(1 for it in ordered if it.get("_ransomware"))
-    n_poc = sum(1 for it in ordered if _has_poc(it))
-
-    head = f"\U0001f6e1\ufe0f <b>보안 아침 브리핑</b> \u2014 {today}  (총 {len(ordered)}건)"
-    # 오늘 우선 확인(1초 판단)
-    stat = []
-    if n_kev: stat.append(f"실제 악용(KEV) {n_kev}")
-    if n_crit: stat.append(f"Critical {n_crit}")
-    if n_poc: stat.append(f"\U0001f9e8PoC 언급(미확인) {n_poc}")
-    if n_supply: stat.append(f"공급망 {n_supply}")
-    if n_ransom: stat.append(f"\U0001f480랜섬웨어 {n_ransom}")
-    if stat:
-        head += "\n\U0001f6a8 <b>오늘 우선 확인</b> \u2014 " + " · ".join(stat)
-
-    kev_cves = sorted({r["cve"] for it in ordered for r in it.get("_cve_recs", []) if r.get("kev")})
-    if kev_cves:
-        head += "\n\U0001f534 <b>KEV</b>: " + ", ".join(f"<code>{_esc(c)}</code>" for c in kev_cves)
-
-    # 요약 문단(라벨 한글)
-    tldr = _esc(data.get("tldr"))
-    if tldr:
-        head += f"\n\n\U0001f4f0 <b>오늘의 요약</b>\n{tldr}"
-
-    # 🧪 오늘 분석/재현 추천 — 위험도 상위 CVE 자동 선정(모의해킹/취약점분석 후보)
-    def _rec_reason(it):
-        rs = []
-        if _is_kev(it): rs.append("KEV")
-        if _has_poc(it): rs.append("PoC 언급(미확인)")
-        if it.get("_ransomware"): rs.append("랜섬웨어")
-        if _max_score(it) >= 9.0: rs.append("CVSS≥9")
-        if it.get("_cwe_top25"): rs.append("CWE Top25")
-        if _is_supply(it): rs.append("공급망")
-        return ", ".join(rs[:3])
-
-    cve_items = [it for it in ordered if it.get("_cve_recs") and risk_level(it)]
-    cve_items.sort(key=lambda it: (-(risk_level(it)[2]), -int(_is_kev(it)),
-                                   -int(_has_poc(it)), -_max_score(it)))
-    recs = [it for it in cve_items if (risk_level(it)[2] >= 5 or _is_kev(it))][:3]
-    if recs:
-        rec_lines = ["\n\U0001f9ea <b>오늘 분석/재현 추천</b>"]
-        for i, it in enumerate(recs, 1):
-            cve = next((r["cve"] for r in it["_cve_recs"]), "")
-            reason = _rec_reason(it)
-            rec_lines.append(f"{i}. <code>{_esc(cve)}</code>" + (f" \u2014 {reason}" if reason else ""))
-        head += "\n" + "\n".join(rec_lines)
-
-    # 목차(짧은 라벨)
-    toc = ["\n\U0001f4d1 <b>목차</b>"]
-    pos = 0
-    for key, lab in GROUPS:
-        if not groups[key]:
-            continue
-        toc.append(f"<b>{lab}</b> ({len(groups[key])})")
-        for it in groups[key]:
-            num = NUM[pos] if pos < len(NUM) else f"{pos+1}."
-            toc.append(f"{num} {_short_label(it)}")
-            pos += 1
-    head += "\n" + "\n".join(toc)
-
-    blocks = [head]
-    pos = 0
-    for key, lab in GROUPS:
-        if not groups[key]:
-            continue
-        blocks.append(f"<b>{lab}</b>")
-        for it in groups[key]:
-            blocks.append(_item_block(pos, it))
-            pos += 1
-
-    model_note = f" (요약: {LAST_SUCCESS_MODEL['name']})" if LAST_SUCCESS_MODEL["name"] else ""
-    blocks.append(
-        "\u2139\ufe0f <i>심각도·CWE·분류·EPSS·KEV·제품·버전·랜섬웨어는 NVD/FIRST/CISA 공식 데이터, "
-        "PoC는 원문 키워드 언급만 표시(공개 여부 미확인), 우선순위는 공식 지표 중심. "
-        f"핵심·원리·조치·ATT&amp;CK는 AI 요약/추정이므로 대응 전 출처 원문 확인.{model_note}</i>"
-    )
+    ordered = select_news(data.get("items", []))
+    head = f"🛡 <b>보안 아침 브리핑</b> — {today} (총 {len(ordered)}건)"
+    head += f"\n실제 악용(KEV) {sum(_is_kev(it) for it in ordered)}건 · CVSS 9+ {sum(_max_score(it) >= 9 for it in ordered)}건"
+    head += "\n정렬: KEV → CVSS 9+ → 종합 우선순위 → 기타"
+    blocks = [head] + [_item_block(i, it) for i, it in enumerate(ordered)]
+    model = _esc(LAST_SUCCESS_MODEL["name"] or "미확인")
+    blocks.append(f"ℹ️ AI 모델: {model}\n"
+                  "공식 지표 출처: CISA / NVD API(평가기관 별도 표기) / FIRST. "
+                  "우선순위는 자체 기준이며 실제 환경 위험도와 다릅니다. "
+                  "기사에 등장한 CVE를 연결한 것으로 모든 CVE가 기사 사건의 직접 원인이라는 뜻은 아닙니다. "
+                  "AI 요약·원리·조치는 원문 대조 필요. PoC 공개 여부 미확인. 영향 제품은 대표 항목이며 전체 적용 조건은 공식 자료 확인.")
     return blocks
 
 
-# ── 요약 생략 모드(한도 초과) ─────────────────────────
 def fallback_blocks(items, today):
     blocks = [f"\U0001f6e1\ufe0f <b>보안 아침 브리핑</b> \u2014 {today}\n"
               f"\u26a0\ufe0f <b>요약 서비스(Gemini) 한도/오류</b> \u2014 제목·공식수치·링크만 제공"]
     # CVE 있는 항목 위주로 최소 정보
     shown = 0
     body = []
-    for it in sorted(items, key=lambda i: (-int(_is_kev(i)), -(risk_level(i) or ("", "", -1))[2], -_max_score(i))):
+    for it in select_news(items):
         if shown >= MAX_ITEMS:
             break
         recs = it.get("_cve_recs", [])
         line = [f"\u2022 <b>{_esc(it.get('title'))}</b>"]
-        if it.get("_products"):
-            line.append(f"  제품: {_esc(', '.join(it['_products'][:3]))}")
-        for r in recs[:MAX_CVE_PER_ITEM]:
-            seg = [f"<code>{_esc(r['cve'])}</code>"]
-            if r.get("score") is not None:
-                seg.append(f"CVSS {r['score']}")
-            elif r.get("in_nvd") is False:
-                seg.append("NVD 대기")
-            if r.get("epss"):
-                seg.append(f"EPSS {r['epss']}·{r.get('percentile','')}")
-            if r.get("kev"):
-                seg.append("\U0001f534KEV")
-            line.append("  " + " · ".join(seg))
+        rl = risk_level(it)
+        line.append(f"우선순위: {rl[0] if rl else '미평가'}")
+        detail = _cve_line(it)
+        if detail:
+            line.append(detail)
         if it.get("link"):
             link = article_link(it["link"], it.get("source", ""))
             if link:
@@ -1469,9 +1398,7 @@ def main():
     today = datetime.datetime.now(KST).strftime("%Y-%m-%d")
     kev_items, kev_meta = fetch_kev()
     rss = enrich_with_body(collect_rss_candidates())
-    # 같은 CVE를 KEV 항목과 기사가 둘 다 다루면 중복 → 병합.
-    # RSS(기사 본문이 풍부)를 앞에 둬 본문을 보존. KEV 사실(CVSS/KEV/랜섬 등)은
-    # enrich_cve_facts가 CVE 기준으로 주입하므로 KEV 항목이 흡수돼도 KEV 표시는 유지됨.
+    # KEV 등록 소식을 별도로 보존하고, 동일 URL/거의 동일한 기사만 병합.
     items = dedup_candidates(rss + kev_items)
     print(f"총 후보 {len(items)} (RSS {len(rss)} + KEV {len(kev_items)} → 병합 {len(items)})")
 
@@ -1480,6 +1407,7 @@ def main():
         return
 
     enrich_cve_facts(items, kev_meta)
+    items = select_news(items)
     raw = summarize(items)
     data = parse_digest(raw)
 
