@@ -2,9 +2,13 @@
 """보안 아침 브리핑 봇 — v14 개발판.
 커밋 f6af989 기반: 수집 주소, 위험도 선별, CVE별 공식 정보 표시 개선.
 기사 ID 연결, 링크 검사, 안전한 외부 요청, 출력 검증 및 오류 로그 보호.
-아직 장기 중복 이력, 스케줄 복구, 전체 라이브 검증 전이다.
+발송 이력, 예비 스케줄, 개발용 테스트 모드 포함. 실제 운영 검증은 배포 전 필요.
 """
 import os
+import hashlib
+import ssl
+import http.client
+from pathlib import Path
 import re
 import html
 import json
@@ -40,7 +44,7 @@ EPSS_API = "https://api.first.org/data/v1/epss"
 NVD_CACHE_FILE = "nvd_cache.json"
 NVD_CACHE_TTL = 24 * 3600
 
-HOURS = 24
+HOURS = 36
 MAX_CANDIDATES_RSS = 24
 MAX_PER_SOURCE = 5
 MAX_NVD_LOOKUPS = 16
@@ -61,6 +65,10 @@ FALLBACK_MODELS = [
 
 # 이번 실행에서 실제 요약에 성공한 모델명을 기록(로그 + 브리핑 하단 표기용)
 LAST_SUCCESS_MODEL = {"name": None}
+MODEL_NOTICES = []
+COLLECTION = {"rss_ok": 0, "rss_fail": 0, "kev_ok": False, "rejected": 0}
+STATE_PATH = Path(".secnews-state/history.json")
+STATE_DAYS = 30
 
 MAX_RETRIES_503 = 2        # 503/타임아웃만 짧게 재시도(429는 재시도 안 함)
 RETRYABLE_STATUS = (500, 502, 503, 504)   # 429 제외!
@@ -97,7 +105,7 @@ CWE_TO_CLASS = {
     "CWE-416": "Use After Free", "CWE-787": "Out-of-bounds Write",
     "CWE-125": "Out-of-bounds Read", "CWE-119": "Memory Corruption",
     "CWE-190": "Integer Overflow", "CWE-400": "DoS / Resource Exhaustion",
-    "CWE-611": "XXE", "CWE-918 ": "SSRF", "CWE-420": "Missing Auth (Critical Resource)",
+    "CWE-611": "XXE", "CWE-918": "SSRF", "CWE-420": "Missing Auth (Critical Resource)",
     "CWE-732": "Incorrect Permission", "CWE-276": "Incorrect Default Permission",
 }
 CWE_LABEL = {  # 분석 섹션에 코드+영문명
@@ -215,14 +223,37 @@ def safe_url(url, hosts):
         return None
 
 
-def public_dns(host):
+def resolve_public_ips(host):
     try:
         answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        return bool(answers) and all(ipaddress.ip_address(x[4][0]).is_global
-                                     and not ipaddress.ip_address(x[4][0]).is_multicast
-                                     for x in answers)
+        ips = list(dict.fromkeys(x[4][0] for x in answers))
+        if not ips or any(not ipaddress.ip_address(ip).is_global or
+                          ipaddress.ip_address(ip).is_multicast or
+                          ipaddress.ip_address(ip).is_reserved for ip in ips):
+            return []
+        return ips
     except (OSError, ValueError):
-        return False
+        return []
+
+
+class PinnedHTTPS(http.client.HTTPSConnection):
+    """Connect to the checked numeric IP, with TLS SNI and cert validation for host."""
+    def __init__(self, host, ip):
+        super().__init__(host, port=443, timeout=5, context=ssl.create_default_context())
+        self.ip = ip
+
+    def connect(self):
+        addr = ipaddress.ip_address(self.ip)
+        family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+        raw = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            raw.settimeout(5)
+            raw.connect((self.ip, 443))
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+            self.sock.settimeout(12)
+        except BaseException:
+            raw.close()
+            raise
 
 
 def clean_tracking(url):
@@ -236,43 +267,60 @@ def clean_tracking(url):
 
 
 def bounded_fetch(url, allowed_hosts, final_hosts, content_types):
-    """HTTPS only; validate every redirect; no secrets or cookies in news requests."""
-    with requests.Session() as session:
-        session.trust_env = False
-        for _ in range(5):
-            current = safe_url(url, allowed_hosts)
-            if current:
-                current = clean_tracking(current)
-            if not current or not public_dns(urlsplit(current).hostname):
-                return None, None
-            # Avoid forwarding cookies between requests/redirects.
-            session.cookies.clear()
+    """Direct TLS to a validated IP. Revalidate each redirect; no credentials/cookies."""
+    deadline = time.monotonic() + 40
+    for _ in range(5):
+        current = safe_url(url, allowed_hosts)
+        if not current or time.monotonic() >= deadline:
+            return None, None
+        current = clean_tracking(current)
+        parsed = urlsplit(current)
+        ips = resolve_public_ips(parsed.hostname)
+        if not ips:
+            return None, None
+        # Prefer IPv4 on hosted runners; try a second address on connection failure.
+        for ip in sorted(ips, key=lambda v: ipaddress.ip_address(v).version)[:2]:
+            conn = None
             try:
-                with session.get(current, timeout=(5, 12), headers=UA, stream=True,
-                                 allow_redirects=False) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308):
-                        location = resp.headers.get("Location")
-                        if not location:
+                conn = PinnedHTTPS(parsed.hostname, ip)
+                target = parsed.path or "/"
+                if parsed.query:
+                    target += "?" + parsed.query
+                conn.request("GET", target, headers={**UA, "Accept-Encoding": "identity"})
+                resp = conn.getresponse()
+                if resp.status in (301, 302, 303, 307, 308):
+                    location = resp.getheader("Location")
+                    if not location:
+                        return None, None
+                    url = urljoin(current, location)
+                    break
+                if resp.status != 200 or not safe_url(current, final_hosts):
+                    return None, None
+                mime = resp.getheader("Content-Type", "").split(";", 1)[0].lower().strip()
+                if mime not in content_types or resp.getheader("Content-Encoding", "identity").lower() != "identity":
+                    return None, None
+                size = resp.getheader("Content-Length", "")
+                if size.isdigit() and int(size) > MAX_HTTP_BYTES:
+                    return None, None
+                body = bytearray()
+                while True:
+                    if time.monotonic() >= deadline:
+                        return None, None
+                    chunk = resp.read1(16384)
+                    if not chunk:
+                        if size.isdigit() and len(body) != int(size):
                             return None, None
-                        url = urljoin(current, location)
-                        continue
-                    if resp.status_code != 200 or not safe_url(current, final_hosts):
+                        return current, bytes(body)
+                    body.extend(chunk)
+                    if len(body) > MAX_HTTP_BYTES:
                         return None, None
-                    mime = resp.headers.get("Content-Type", "").split(";", 1)[0].lower().strip()
-                    if mime not in content_types:
-                        return None, None
-                    size = resp.headers.get("Content-Length", "")
-                    if size.isdigit() and int(size) > MAX_HTTP_BYTES:
-                        return None, None
-                    body = bytearray()
-                    deadline = time.monotonic() + 20
-                    for chunk in resp.iter_content(chunk_size=16384):
-                        if len(body) + len(chunk) > MAX_HTTP_BYTES or time.monotonic() > deadline:
-                            return None, None
-                        body.extend(chunk)
-                    return current, bytes(body)
-            except (requests.exceptions.RequestException, ValueError):
-                return None, None
+            except (OSError, ValueError, http.client.HTTPException):
+                continue
+            finally:
+                if conn is not None:
+                    conn.close()
+        else:
+            return None, None
     return None, None
 
 
@@ -329,6 +377,8 @@ def collect_rss_candidates():
             ok.append(f"{src}({n})")
         except Exception as ex:
             (fail if verified else skip).append(f"{src}: {type(ex).__name__}")
+    COLLECTION["rss_ok"] = len(ok)
+    COLLECTION["rss_fail"] = len(fail) + len(skip)
     print("RSS 수집 성공:", ", ".join(ok) or "없음")
     if fail:
         print("RSS 실패(검증 소스):", " | ".join(fail))
@@ -391,6 +441,7 @@ def enrich_with_body(cands):
             snip += 1
         it.pop("dt", None)
         kept.append(it)
+    COLLECTION["rejected"] = rejected
     print(f"본문 추출: 성공 {full} / snippet {snip} / URL 제외 {rejected}")
     return kept
 
@@ -402,6 +453,9 @@ def fetch_kev():
         if response.status_code != 200:
             raise ValueError("KEV HTTP 오류")
         data = response.json()
+        if not isinstance(data.get("vulnerabilities"), list) or not data["vulnerabilities"]:
+            raise ValueError("KEV 응답 오류")
+        COLLECTION["kev_ok"] = True
     except Exception as ex:
         print("KEV 수집 실패:", type(ex).__name__)
         return [], {}
@@ -412,7 +466,7 @@ def fetch_kev():
             "added": v.get("dateAdded", ""),
             "ransomware": (v.get("knownRansomwareCampaignUse", "Unknown") or "").lower() == "known",
         }
-    cutoff = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    cutoff = (datetime.datetime.now(KST).date() - datetime.timedelta(days=2)).isoformat()
     out = []
     for v in data.get("vulnerabilities", []):
         if CVE_RE.fullmatch(v.get("cveID", "")) and v.get("dateAdded", "") >= cutoff:
@@ -538,6 +592,7 @@ def check_gemini_updates(approved_models):
         )
 
         if candidates:
+            MODEL_NOTICES.extend(candidates[:5])
             print(
                 "Gemini 미검토 모델 후보: "
                 + ", ".join(candidates[:10])
@@ -554,6 +609,7 @@ def check_gemini_updates(approved_models):
         ]
 
         if missing:
+            MODEL_NOTICES.extend("목록 미확인: " + m for m in missing)
             print(
                 "현재 API 목록에서 확인되지 않은 모델: "
                 + ", ".join(missing)
@@ -699,7 +755,7 @@ def enrich_cve_facts(items, kev_meta):
 
     for it, cves in zip(items, per_item):
         total_cves = len(cves)
-        cves = cves[:MAX_CVE_PER_ITEM + 5]
+        cves = sorted(cves, key=lambda c: (c not in kev_meta, -((cache.get(c) or {}).get("score") or 0), c))[:MAX_CVE_PER_ITEM + 5]
         recs = []
         cls_set, cwe_disp, prod_set, ver_set = [], [], [], []
         kev_added, ransomware, cwe_top25 = "", False, False
@@ -1338,6 +1394,9 @@ def fallback_blocks(items, today):
         line = [f"\u2022 <b>{_esc(it.get('title'))}</b>"]
         rl = risk_level(it)
         line.append(f"우선순위: {rl[0] if rl else '미평가'}")
+        if it.get("content"):
+            line.append("원문 발췌: " + _esc(it["content"][:400]))
+        line.append("출처: " + _esc(it.get("source", "")))
         detail = _cve_line(it)
         if detail:
             line.append(detail)
@@ -1394,33 +1453,101 @@ def send_telegram_blocks(blocks):
             raise RuntimeError("Telegram 요청 또는 응답 오류") from None
 
 
+def load_history():
+    try:
+        if STATE_PATH.stat().st_size > 500_000:
+            return {}
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        cutoff = (datetime.datetime.now(KST).date() - datetime.timedelta(days=STATE_DAYS)).isoformat()
+        today = datetime.datetime.now(KST).date().isoformat()
+        return {k: v for k, v in data.items() if isinstance(k, str)
+                and (re.fullmatch(r"[a-f0-9]{64}", k) or k == "completed")
+                and isinstance(v, str) and cutoff <= v <= today
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", v)}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def save_history(history):
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(history, sort_keys=True), encoding="utf-8")
+    tmp.replace(STATE_PATH)
+
+
+def news_key(it):
+    # Same article suppressed unless a significant verified status changes.
+    # Separate KEV announcements from journalistic articles. No raw article text saved.
+    link = it.get("link", "")
+    kev = sorted((r["cve"], r.get("kev_added", ""), bool(r.get("ransomware")))
+                 for r in it.get("_cve_recs", []) if r.get("kev"))
+    key = [link, it.get("content_type") == "kev", kev]
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
+
+def status_block():
+    return (f"수집: RSS 성공 {COLLECTION['rss_ok']}/{len(FEEDS)} · "
+            f"KEV {'성공' if COLLECTION['kev_ok'] else '실패'} · "
+            f"검증 제외 {COLLECTION['rejected']}건")
+
+
 def main():
-    today = datetime.datetime.now(KST).strftime("%Y-%m-%d")
+    today = datetime.datetime.now(KST).date().isoformat()
+    mode = os.environ.get("SECNEWS_MODE", "preview")
+    if mode not in {"preview", "test", "production"}:
+        raise ValueError("Invalid SECNEWS_MODE")
+    history = load_history() if mode == "production" else {}
+    if mode == "production" and history.get("completed") == today:
+        print("오늘 발송 완료 — 중복 실행 생략")
+        return
     kev_items, kev_meta = fetch_kev()
     rss = enrich_with_body(collect_rss_candidates())
-    # KEV 등록 소식을 별도로 보존하고, 동일 URL/거의 동일한 기사만 병합.
     items = dedup_candidates(rss + kev_items)
-    print(f"총 후보 {len(items)} (RSS {len(rss)} + KEV {len(kev_items)} → 병합 {len(items)})")
-
-    if not items:
-        send_telegram_blocks([f"\U0001f6e1\ufe0f <b>보안 아침 브리핑</b> \u2014 {today}\n\n발송 가능한 신규 항목이 없습니다. 수집 장애 또는 URL 검증 제외 가능성이 있으므로 실행 로그를 확인하세요."])
-        return
-
     enrich_cve_facts(items, kev_meta)
-    items = select_news(items)
-    raw = summarize(items)
-    data = parse_digest(raw)
-
-    if not data or "items" not in data:
-        print("요약 생략 모드로 발송")
-        send_telegram_blocks(fallback_blocks(items, today))
+    items = select_news([it for it in items if news_key(it) not in history])
+    selected_keys = [news_key(it) for it in items]
+    if items:
+        raw = summarize(items)
+        data = parse_digest(raw)
+        if data and valid_digest(data, {it.get("article_id") for it in items}):
+            order = {it["article_id"]: i for i, it in enumerate(items)}
+            data["items"].sort(key=lambda row: order[row["article_id"]])
+            data = merge_facts(data, items)
+        else:
+            data = None
+        blocks = format_blocks(data, today) if data else fallback_blocks(items, today)
+    else:
+        blocks = [f"🛡 <b>보안 아침 브리핑</b> — {today}\n발송 가능한 미발송 신규 항목 없음 (수집 상태 확인)"]
+    blocks[0] += "\n" + status_block()
+    if mode != "production":
+        blocks[0] = "[테스트 / 운영 이력 미반영]\n" + blocks[0]
+    notices = {hashlib.sha256(("model:" + n).encode()).hexdigest(): n for n in MODEL_NOTICES}
+    notices = {k: n for k, n in notices.items() if k not in history}
+    if notices:
+        blocks.append("Gemini 갱신 검토 후보 (무료 여부 미확인, 자동 호출 안 함): " +
+                      _esc(", ".join(notices.values())))
+    if mode == "preview":
+        print(f"미리보기 생성: 기사 {len(items)}건, 메시지 {len(_chunk(blocks))}개")
+        print(status_block())
+        if not COLLECTION["rss_ok"] and not COLLECTION["kev_ok"]:
+            raise RuntimeError("모든 뉴스 수집 실패")
         return
-
-    data = merge_facts(data, items)
-    if not data:
-        send_telegram_blocks(fallback_blocks(items, today))
-        return
-    send_telegram_blocks(format_blocks(data, today))
+    # Do not mark an incomplete network send as delivered. On partial failure,
+    # previously confirmed articles remain marked, while header/footer may repeat.
+    if not COLLECTION["rss_ok"] and not COLLECTION["kev_ok"]:
+        raise RuntimeError("모든 뉴스 수집 실패 — 예비 실행 대상")
+    send_telegram_blocks([blocks[0]])
+    for key, block in zip(selected_keys, blocks[1:1 + len(items)]):
+        send_telegram_blocks([block])
+        if mode == "production":
+            history[key] = today
+            save_history(history)
+    if blocks[1 + len(items):]:
+        send_telegram_blocks(blocks[1 + len(items):])
+    if mode == "production":
+        history.update({key: today for key in notices})
+        history["completed"] = today
+        save_history(history)
     print("발송 완료")
 
 

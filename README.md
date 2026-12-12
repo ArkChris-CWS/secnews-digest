@@ -1,80 +1,22 @@
-# 보안 아침 브리핑 봇 (Telegram)
+# SecNews Digest v14 — 통합 배포 후보
 
-매일 아침 08:00(KST) 국내외 보안 뉴스 + CISA KEV(실제 악용 취약점)를 수집·요약해
-텔레그램으로 보내는 봇. **GitHub Actions가 클라우드에서 실행하므로 내 PC를 켜둘 필요가 없다.**
+한국어 보안 아침 브리핑. 공개 뉴스와 CISA KEV, NVD, FIRST EPSS를 수집하고 승인된 무료 Gemini 모델로 요약합니다. Python이 기사 ID, 원본 링크 및 공식 지표를 연결합니다.
 
-```
-수집(RSS + CISA KEV) → 요약(Gemini 무료 티어) → 발송(Telegram)
-        └ GitHub Actions cron(매일 08:00 KST)이 자동 실행
-```
+## 적용
+기준: `upgrade/v14` 커밋 `f2445aeb46ae438fa2a1e347a748c04b26709e98`. 기존 저장소의 같은 경로에 이 묶음의 파일을 덮어쓴 뒤 하나의 커밋으로 저장합니다. `.keepalive` 등 다른 파일은 유지합니다. 기존 GitHub Secrets `GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`를 그대로 사용하며 파일에 키를 입력하지 않습니다. Google AI Studio 프로젝트는 무료 등급 유지. 개발 브랜치에서 기존 `security-morning-digest` 워크플로를 수동 실행하면 실제 Telegram 테스트 메시지를 보냅니다. 성공 확인 후 PR을 통해 main에 병합합니다.
 
-비용: **0원** (GitHub Actions 무료 + Gemini 무료 티어 + 텔레그램 무료)
+## 운영
+- 06:40 KST 목표, 07:40/08:40 예비 실행. 당일 전체 발송이 완료되면 예비 실행은 생략합니다. GitHub 스케줄은 지연/누락될 수 있습니다.
+- 36시간 RSS 조회와 30일 해시 이력으로 날짜 경계 누락을 줄입니다. 최초 실행, 캐시 삭제/실패, 새 기사 URL, 전송 성공 여부를 알 수 없는 네트워크 오류에는 중복이 생길 수 있습니다. 동일 URL의 KEV/랜섬웨어 상태 변경은 재발송할 수 있습니다. 모든 수정 기사를 감지하는 것은 아닙니다. 최대 8개 기사 선별이며 모든 보안 뉴스 수집을 보장하지 않습니다.
+- 공개 GitHub Actions 캐시에 기사 해시 및 날짜만 저장합니다. 비밀이 아니며, 해시는 알려진 공개 URL로 추정할 수 있습니다. 비밀 키, 토큰, 수신자 정보, 요약 원문은 캐시하지 않습니다. 캐시는 영구 저장소가 아닙니다.
+- Gemini 후보는 로그/브리핑에 안내합니다. 모델 목록에 있어도 무료가 보장되지 않으므로, AI Studio 할당량과 공식 요금 확인 후 `FALLBACK_MODELS`를 검토하여 변경합니다. 자동 호출은 승인 목록에 한정합니다. 모든 모델 실패 시 공식 데이터 및 원문 발췌 발송. API가 실패하더라도 Telegram 서비스나 네트워크까지 실패하면 발송할 수 없습니다.
+- RSS/기사 다운로드는 HTTPS 허용 도메인, 모든 리다이렉트 검사, 공인 IP 확인 후 검증된 숫자 IP에 직접 연결하고 원래 호스트 TLS 인증서를 검증합니다. 압축 강제 응답, HTTP 오류, 제한 초과 등은 제외합니다. 정상 사이트도 차단될 수 있습니다. 링크 안전 및 내용 정확성이 100% 보장되지 않습니다.
+- CVSS는 평가기관과 버전을 표시합니다. 위험도는 자체 선별 기준입니다. KEV 미등재는 실제 악용이 없다는 뜻이 아니며, PoC 언급은 공개/검증 여부를 보장하지 않습니다. AI 설명은 원문 대조가 필요합니다.
+- 직접 의존성은 PyPI 확인 버전으로 고정. 전이 의존성 전체 해시 잠금 및 최신 취약점 무결점 검증은 미완료. GitHub Actions는 공식 저장소의 조회된 태그 커밋으로 고정했습니다.
+- `SECNEWS_MODE=preview`: 전송 없이 수집/요약 수행(키가 있으면 AI 사용). `test`: 테스트 라벨을 붙여 실제 발송, 운영 이력 변경 없음. `production`: 실제 발송/이력 저장. 기본은 preview.
 
----
+## 확인 및 복구
+GitHub Actions에서 설치/단위 테스트 및 실행 결과를 확인하고 Telegram의 실제 기사 링크와 날짜, 정렬, AI 모델 표시를 검토합니다. 테스트에서 수집 실패 또는 패키지 설치 오류가 있으면 main에 병합하지 않습니다. 운영에 문제 발생 시 병합 커밋을 revert하거나 스케줄 워크플로를 중지합니다. 공개 저장소이므로 소스/로그를 공개 가능한 데이터로 취급합니다.
 
-## 디렉터리 구조
-
-```
-secnews-digest/
-├── main.py
-├── requirements.txt
-├── README.md
-└── .github/
-    └── workflows/
-        └── daily.yml
-```
-
----
-
-## 셋업 (한 번만, 약 10분)
-
-### 1. 텔레그램 봇 토큰 + chat_id
-
-1. 텔레그램에서 `@BotFather` 검색 → `/newbot` → 안내대로 진행 → **봇 토큰** 받기
-2. 방금 만든 봇과 대화창을 열고 아무 메시지나 한 번 전송
-3. 브라우저에서 아래 주소 열기 (`<토큰>`을 본인 토큰으로 교체):
-   `https://api.telegram.org/bot<토큰>/getUpdates`
-4. 응답 JSON에서 `"chat":{"id": ...}` 의 숫자 = **chat_id**
-
-### 2. Gemini API 키 (무료)
-
-1. Google AI Studio(aistudio.google.com)에서 **API 키 발급** (신용카드 불필요)
-2. ⚠️ 무료로 쓰려면 해당 프로젝트에 **결제(billing)를 켜지 말 것** — 켜면 무료 티어가 사라진다.
-
-### 3. GitHub 저장소 + Secrets
-
-1. 새 저장소 생성 후 이 파일들을 그대로 올린다.
-   - 무료로 쓰려면 **public 저장소**가 가장 간단(Actions 무제한 무료).
-   - private도 월 2,000분 무료라 이 작업(월 ~30분)은 무료 범위.
-2. 저장소 **Settings → Secrets and variables → Actions → New repository secret** 에서 3개 등록:
-   - `TELEGRAM_BOT_TOKEN`
-   - `TELEGRAM_CHAT_ID`
-   - `GEMINI_API_KEY`
-
-### 4. 테스트 → 자동화
-
-1. 저장소 **Actions** 탭 → `security-morning-digest` → **Run workflow** (수동 실행)
-2. 텔레그램으로 브리핑이 오면 성공. 이후 매일 08:00(KST) 자동 발송된다.
-
----
-
-## 소스 추가 / 검증
-
-- 소스는 `main.py`의 `FEEDS` 딕셔너리에서 줄을 추가/주석 처리해 켜고 끈다.
-- URL이 막히면 그 소스만 자동으로 건너뛰고, Actions 로그에 `RSS 수집 실패`로 표시된다.
-- 모의해킹용 보강 소스(주석으로 포함됨): **PortSwigger Research**(웹 취약점 원리), **Exploit-DB**(PoC 출현).
-  켤 때는 주석을 풀고 최신 RSS URL이 맞는지 확인할 것.
-- 국내 공식 소스(KISA 보호나라/KrCERT, KNVD)도 RSS를 제공한다:
-  - https://krcert.or.kr/kr/subPage.do?menuNo=205121
-
----
-
-## 알아둘 점
-
-- **GitHub Actions 스케줄은 저장소가 60일간 활동(커밋 등)이 없으면 자동 중지**된다.
-  중지되면 "다시 켜라"는 메일이 오고, 버튼 한 번으로 재개된다.
-- GitHub cron은 부하 시간대에 수 분~수십 분 지연될 수 있다(정시 보장 X). "8시쯤"엔 충분.
-- `main.py`의 `GEMINI_MODEL` 값(모델명)은 시점에 따라 바뀔 수 있으니, 호출이 실패하면
-  Google AI Studio에서 사용 가능한 모델명을 확인해 교체한다.
-- 요약의 "원리" 항목은 RSS 요약 기반이라 깊이가 제한적이다. 깊은 분석은 각 항목의
-  출처 링크(패치 diff·CVE·연구 블로그)를 직접 보는 것을 전제로 한다.
+## 검증 범위
+이 묶음은 Python 문법 검사 및 오프라인 단위 테스트를 통과한 배포 후보입니다. 테스트 환경에는 feedparser/trafilatura가 없어 로컬 검증에서 모듈 대체를 사용했으며, GitHub Actions에서 실제 설치와 테스트를 다시 수행합니다. 실제 외부 RSS, TLS 연결, Gemini API, Telegram, Actions 캐시 실행은 검증 전입니다.
