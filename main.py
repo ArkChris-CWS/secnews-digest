@@ -748,7 +748,7 @@ class GeminiAPIError(Exception):
         super().__init__(f"Gemini HTTP {status}")
 
 
-def _call_gemini(model, payload):
+def _call_gemini(model, payload, read_timeout=60):
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
     if not api_key:
@@ -780,7 +780,7 @@ def _call_gemini(model, payload):
         url,
         headers=headers,
         json=body,
-        timeout=(10, 120),
+        timeout=(5, read_timeout),
         allow_redirects=False,
     )
 
@@ -834,12 +834,40 @@ def summarize(items):
         print("Gemini API 키 없음 → 요약 생략")
         return None
 
-    for model in get_gemini_model_list():
+    total_deadline = time.monotonic() + 300
+    models = get_gemini_model_list()
+
+    for index, model in enumerate(models):
+
+        remaining_total = total_deadline - time.monotonic()
+
+        if remaining_total < 15:
+            print("Gemini 전체 시간 예산 소진 → 요약 생략")
+            return None
+
+        models_left = len(models) - index
+        model_budget = min(75, remaining_total / models_left)
+        model_deadline = time.monotonic() + model_budget
 
         for attempt in range(MAX_RETRIES_503 + 1):
 
+            remaining = min(
+                total_deadline - time.monotonic(),
+                model_deadline - time.monotonic(),
+            )
+
+            if remaining < 15:
+                print(f"[{model}] 시간 예산 부족 → 다음 모델")
+                break
+
+            read_timeout = min(60, remaining - 5)
+
             try:
-                raw = _call_gemini(model, payload)
+                raw = _call_gemini(
+                    model,
+                    payload,
+                    read_timeout=read_timeout,
+                )
                 data = parse_digest(raw)
 
                 allowed_keys = {
@@ -897,6 +925,16 @@ def summarize(items):
 
             if attempt < MAX_RETRIES_503:
                 delay = 5 * (2 ** attempt)
+
+                remaining = min(
+                    total_deadline - time.monotonic(),
+                    model_deadline - time.monotonic(),
+                )
+
+                if remaining < delay + 15:
+                    print(f"[{model}] 재시도 시간 부족 → 다음 모델")
+                    break
+
                 print(f"[{model}] {delay}초 후 재시도")
                 time.sleep(delay)
 
