@@ -723,23 +723,58 @@ def epss_lookup_bulk(cves):
         return {}
 
 
+# Conservative association: a mention is not evidence of an incident's cause.
+_ALIAS_CVE = re.compile(
+    r"(?P<alias>[A-Za-z][A-Za-z0-9.-]{2,40}|[가-힣]{2,24})\s*"
+    r"\(\s*(?:[A-Za-z][A-Za-z0-9.-]{2,40}\s*[,，]\s*)?"
+    r"(?P<cve>CVE-\d{4}-\d{4,})\s*\)", re.I)
+_VULN_HEADLINE = re.compile(
+    r"취약점|결함|제로데이|인증\s*우회|인가\s*우회|\b(?:flaws?|vulnerabilit(?:y|ies)|zero[- ]day|bugs?|bypass|exploits?|exploited|exploiting|exploitation|attacks?)\b", re.I)
+_UNCERTAIN = re.compile(r"\b(?:unconfirmed|unclear|unknown|unrelated|not linked|not confirmed|no evidence|whether|possibly|suspected|may be|speculat\w*)\b|미확인|불명확|확인되지|관련\s*없|추측", re.I)
+
+
+def primary_cves(item):
+    title = item.get("title", "")
+    direct = {c.upper() for c in CVE_RE.findall(title)}
+    if item.get("content_type") == "kev":
+        return direct
+    # An uncertain or non-vulnerability headline cannot promote body-only CVEs.
+    if _UNCERTAIN.search(title) or "?" in title or not _VULN_HEADLINE.search(title):
+        return set()
+    if direct:
+        return direct
+    found = set()
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", item.get("content", "")[:1200]):
+        if _UNCERTAIN.search(sentence):
+            continue
+        for match in _ALIAS_CVE.finditer(sentence):
+            alias = match.group("alias")
+            if alias.casefold() in {"vulnerability", "flaw", "bug", "issue", "exploit", "attack", "cve", "취약점", "결함", "공격", "문제"}:
+                continue
+            if re.search(r"(?<![\w-])" + re.escape(alias) + r"(?![\w-])", title, re.I):
+                found.add(match.group("cve").upper())
+    return found
+
+
 def enrich_cve_facts(items, kev_meta):
     per_item, all_cves = [], set()
     for it in items:
-        title_ids = set(CVE_RE.findall(it.get("title", "").upper()))
-        found = sorted(title_ids | set(CVE_RE.findall(it.get("content", "").upper())),
-                       key=lambda c: (c not in kev_meta, c not in title_ids, c))
+        title_ids = primary_cves(it)
+        found = sorted(title_ids | set(CVE_RE.findall((it.get("title", "") + " " + it.get("content", "")).upper())),
+                       key=lambda c: (c not in title_ids, c not in kev_meta, c))
         per_item.append(found)
-        all_cves.update(found)
+        all_cves.update(title_ids)
     if not all_cves:
-        print("본문 내 CVE 0개")
+        print("핵심 CVE 후보 0개")
+        for it, found in zip(items, per_item):
+            it["_related_cves"] = found
         return
 
     epss = epss_lookup_bulk(all_cves)
     cache = _load_cache()
     cache = {k: v for k, v in cache.items() if isinstance(v, dict) and v.get("in_nvd") is True}
-    title_ids = {c for it in items for c in CVE_RE.findall(it.get("title", "").upper())}
-    miss = sorted(all_cves - cache.keys(), key=lambda c: (c not in kev_meta, c not in title_ids, c))
+    title_ids = set().union(*(primary_cves(it) for it in items))
+    miss = sorted(all_cves - cache.keys(), key=lambda c: (c not in title_ids, c not in kev_meta, c))
     deadline = time.monotonic() + NVD_BUDGET
     queried = 0
     for cve in miss[:MAX_NVD_LOOKUPS]:
@@ -754,6 +789,9 @@ def enrich_cve_facts(items, kev_meta):
         print(f"NVD 조회 예산 제한: {queried}/{len(miss)}; 미조회 점수는 미확인")
 
     for it, cves in zip(items, per_item):
+        primary = primary_cves(it)
+        it["_related_cves"] = sorted(set(cves) - primary)
+        cves = [c for c in cves if c in primary]
         total_cves = len(cves)
         cves = sorted(cves, key=lambda c: (c not in kev_meta, -((cache.get(c) or {}).get("score") or 0), c))[:MAX_CVE_PER_ITEM + 5]
         recs = []
@@ -803,7 +841,7 @@ def enrich_cve_facts(items, kev_meta):
         it["_ransomware"] = ransomware
         it["_cwe_top25"] = cwe_top25
         # 영향 자산 유형: 제품명 우선, 없으면 제목으로 추정
-        asset = detect_asset(" ".join(prod_set)) or detect_asset(it.get("title", ""))
+        asset = detect_asset(" ".join(prod_set)) if recs else ""
         if asset:
             it["_asset"] = asset
         # PoC: 원문 본문에 'PoC 언급(미확인)/익스플로잇' 표현이 명시됐는지(코드 탐지)
@@ -874,10 +912,13 @@ URL, 신규 CVE, 패치 버전, 수치를 임의로 생성하지 않는다.
 기사별 article_id를 그대로 반환하고 서로 다른 기사 사실을 섞지 않는다.
 입력의 모든 기사 ID를 정확히 한 번씩 반환한다. Python이 이미 위험도 기준으로 선별하였다.
 한국어로 작성하고 기술용어는 영문 병기 가능하다. HTML 및 마크다운은 금지한다.
-summary는 핵심 1~2문장, principle은 발생 원리, impact_extra는 영향과 악용 조건,
-action은 원문에 명시된 대응이다. ioc와 attack은 근거 없으면 빈 문자열이다.
+title_ko는 원문 제목의 충실한 한국어 번역(120자 이내)이다. 원문에 없는 판단을 제목에 추가하지 않는다.
+summary는 핵심 1문장(220자 이내), principle은 발생 원리(180자 이내),
+impact_extra는 핵심과 중복되지 않는 영향과 악용 조건(220자 이내), action은 원문 대응(180자 이내)이다.
+기사에 단순 언급된 다른 취약점을 사건 원인처럼 서술하지 않는다.
+ioc는 원문에서 침해지표로 명시된 것만 반환하고 attack은 빈 문자열로 반환한다.
 반드시 다음 구조의 JSON 객체만 반환한다.
-{"tldr":"오늘의 주요 보안 동향", "items":[{"article_id":"입력 ID 그대로", "summary":"핵심 내용", "principle":"발생 원리", "impact_extra":"영향", "action":"대응", "ioc":"", "attack":""}]}
+{"tldr":"오늘의 주요 보안 동향", "items":[{"article_id":"입력 ID 그대로", "title_ko":"한국어 제목", "summary":"핵심 내용", "principle":"발생 원리", "impact_extra":"영향", "action":"대응", "ioc":"", "attack":""}]}
 """
 
 # ── Gemini API 보안 호출 및 자동 폴백 ──────────────────
@@ -1054,7 +1095,7 @@ def summarize(items):
     return None
 
 def valid_digest(data, allowed_ids):
-    fields = {"article_id", "summary", "principle", "impact_extra", "action", "ioc", "attack"}
+    fields = {"article_id", "title_ko", "summary", "principle", "impact_extra", "action", "ioc", "attack"}
     if not isinstance(data, dict) or not set(data) <= {"tldr", "items"}:
         return False
     tldr = data.get("tldr", "")
@@ -1094,7 +1135,7 @@ def merge_facts(data, src_items):
     for row in data["items"]:
         src = by_id[row["article_id"]]
         out = {k: v for k, v in src.items() if k.startswith("_")}
-        for key in ("summary", "principle", "impact_extra", "action", "ioc", "attack"):
+        for key in ("title_ko", "summary", "principle", "impact_extra", "action", "ioc", "attack"):
             out[key] = row.get(key, "")
         # AI는 원본 제목, 출처, URL, 날짜 및 CVE 레코드를 변경할 수 없다.
         out.update(title=src.get("title", ""), published=src.get("published", ""),
@@ -1102,10 +1143,14 @@ def merge_facts(data, src_items):
                    content_type=src.get("content_type", ""))
         body = src.get("title", "") + " " + src.get("content", "")
         known = {m.upper() for m in CVE_RE.findall(body)}
-        for field in ("summary", "principle", "impact_extra", "action", "attack"):
+        for field in ("title_ko", "summary", "principle", "impact_extra", "action", "attack"):
             if any(m.upper() not in known for m in CVE_RE.findall(out[field])):
                 out[field] = "원문 확인"
-        out["_unverified_num"] = verify_numbers(out.get("impact_extra", ""), body)
+        for field in ("title_ko", "summary", "principle", "impact_extra", "action"):
+            if verify_numbers(out.get(field, ""), body):
+                out[field] = "원문 확인"
+        out["attack"] = ""  # No unverified ATT&CK mappings in Telegram.
+        out["_unverified_num"] = False
         # IoC는 원문에 존재하는 문자열만 남기고 클릭 불가 형태로 출력한다.
         norm = lambda v: v.lower().replace("[.]", ".").replace("hxxps", "https").replace("hxxp", "http").replace("[:]", ":")
         out["ioc"] = ", ".join(t.strip() for t in clean_iocs(out["ioc"]).split(",")
@@ -1115,7 +1160,7 @@ def merge_facts(data, src_items):
     return {"tldr": "", "items": result}
 
 
-def _esc(s):
+def _esc(s, preserve_terms=False):
     value = str(s or "").strip()
     value = re.sub(r"(?i)\bhttps?://", lambda m: m.group(0).lower().replace("http", "hxxp"), value)
     # Defang hostname-shaped strings and IPv4, but preserve ordinary numeric versions.
@@ -1124,6 +1169,10 @@ def _esc(s):
     value = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
                    lambda m: m.group(0).replace(".", "[.]"), value)
     value = re.sub(r"(?<=\w)@(?=\w)", "[@]", value)
+    if preserve_terms:
+        # Restore only a small exact technical vocabulary, never as part of a hostname.
+        value = re.sub(r"(?i)(?<![\w.@/\[\]-])(?:ASP\[\.\]NET|\[\.\]NET)(?![\w.@/\[\]-])",
+                       lambda m: m.group(0).replace("[.]", "."), value)
     return html.escape(value, quote=False)
 
 
@@ -1131,7 +1180,8 @@ def article_link(url, source):
     clean = safe_url(url, ARTICLE_HOSTS.get(source, set()))
     if not clean:
         return ""
-    return f'<a href="{html.escape(clean, quote=True)}">원문 기사 / 공식 정보 읽기</a>'
+    label = "NVD 공식 정보" if source == "CISA KEV (실제 악용중)" else "원문 기사 읽기"
+    return f'<a href="{html.escape(clean, quote=True)}">{label}</a>'
 
 
 _BLANK = ("", "원문 확인", "없음", "N/A", "-", "확인 필요")
@@ -1213,6 +1263,30 @@ def select_news(items):
     return sorted(items, key=rank_key)[:MAX_ITEMS]
 
 
+def group_related_news(items):
+    """Group only identical singleton primary CVEs; retain distinct source links.
+    Each group has at most two extra links. Never group unverified/related-only CVEs.
+    """
+    groups, result = {}, []
+    # Prefer a full article over an official short notice, within equal ranking.
+    ordered = sorted(items, key=lambda it: (rank_key(it), it.get("content_type") != "fulltext"))
+    for original in ordered:
+        it = dict(original)
+        ids = {r["cve"] for r in it.get("_cve_recs", [])}
+        key = next(iter(ids)) if len(ids) == 1 and it.get("_total_cves", 1) == 1 else None
+        if key and key in groups:
+            lead = groups[key]
+            links = lead.setdefault("_related_articles", [])
+            if len(links) < 2 and safe_url(it.get("link", ""), ARTICLE_HOSTS.get(it.get("source", ""), set())):
+                links.append({"title": it.get("title", ""), "link": it["link"],
+                              "source": it.get("source", ""), "key": news_key(it)})
+                continue
+        result.append(it)
+        if key:
+            groups[key] = it
+    return result
+
+
 def _is_supply(it):
     t = (it.get("title", "") + it.get("summary", "")).lower()
     return any(w in t for w in ("supply chain", "공급망", "cdn", "plugin", "플러그인",
@@ -1262,151 +1336,117 @@ def _short_label(it):
 
 
 def _cve_line(it):
-    """CVE 한 줄: CVE · CVSS · EPSS(percentile) · KEV."""
     out = []
     for r in it.get("_cve_recs", [])[:MAX_CVE_PER_ITEM]:
-        seg = [f"<code>{_esc(r['cve'])}</code>"]
-        if r.get("in_nvd") is False:
-            seg.append("NVD 분석 대기")
-        elif r.get("score") is not None:
-            ver = _esc(r.get("cvss_version", ""))
+        cid = r["cve"]
+        if CVE_RE.fullmatch(cid):
+            seg = [f'<a href="https://nvd.nist.gov/vuln/detail/{cid}">{cid}</a>']
+        else:
+            seg = [_esc(cid)]
+        if r.get("score") is not None:
             src = _esc(r.get("cvss_source", ""))
-            seg.append(f"CVSS {ver}: {r['score']} {_sev_icon(r.get('severity'))}" + (f" ({src})" if src else ""))
+            seg.append(f"CVSS {_esc(r.get('cvss_version'))}: {r['score']} {_esc(r.get('severity'))}"
+                       + (f" ({src})" if src else ""))
         else:
             seg.append("CVSS 미확인")
         if r.get("epss"):
-            seg.append(f"EPSS {r['epss']}·{r.get('percentile','')}")
+            seg.append(f"EPSS {_esc(r['epss'])} (30일 악용 예측)")
         if r.get("kev"):
-            seg.append("\U0001f534KEV")
+            seg.append("KEV 등재 " + _esc(r.get("kev_added", "")))
+        if r.get("ransomware"):
+            seg.append("해당 CVE의 랜섬웨어 악용 이력")
+        if r.get("cwe"):
+            cwe = r["cwe"]
+            seg.append(_esc(cwe + " " + CWE_LABEL.get(cwe, "")))
         pairs = r.get("product_pairs") or ([(r["product"], r.get("version", ""))] if r.get("product") else [])
         if pairs:
-            seg.append("대표 영향 제품: " + "; ".join(_esc(p + (" " + v if v else " (버전 미확인)")) for p, v in pairs[:2]))
-        if r.get("cwe"):
-            seg.append(_esc(r["cwe"]))
+            seg.append("대표 영향 제품: " + "; ".join(_esc(p + (" " + v if v else " (버전 미확인)"), True) for p, v in pairs[:2]))
         out.append(" · ".join(seg))
     extra = it.get("_total_cves", 0) - MAX_CVE_PER_ITEM
-    tail = f"  (+{extra} more)" if extra > 0 else ""
-    return ("\n".join(f"  • {o}" for o in out) + tail) if out else ""
+    if extra > 0:
+        out.append(f"외 {extra}건 (공식 자료 확인)")
+    return "\n".join(out)
+
+
+def _extra_links(it):
+    lines = []
+    for ref in it.get("_related_articles", []):
+        link = article_link(ref.get("link", ""), ref.get("source", ""))
+        if link:
+            label = _esc(ref["source"]) + " — " + _esc(ref.get("title", "")[:120], True)
+            lines.append("↳ 관련 보도: " + label + " · " + link)
+    return lines
 
 
 def _item_block(idx, it):
-    n = NUM[idx] if idx < len(NUM) else f"{idx + 1}."
-    kev = _is_kev(it)
-    title = f"{n} <b>{_esc(it.get('title'))}</b>"
-    if kev:
-        title += "  \U0001f6a8"
-    lines = [title]
-
-    # 🔥 위험도 한 줄(공식 데이터 종합) — 제목 바로 아래(1초 판단)
+    n = f"{idx+1:02d}."
+    title = it.get("title_ko", "")
+    if title in _BLANK or len(title) > 120:
+        title = it.get("title", "")
+    lines = [f"<b>{n} {_esc(title[:220], True)}</b>"]
+    if title != it.get("title", ""):
+        lines.append("제목: AI 번역 · 원제는 원문 링크 참조")
     rl = risk_level(it)
-    if rl:
-        label, emoji, _sc = rl
-        lines.append(f"\U0001f525 <b>우선순위</b>: {emoji} {label}")
-
-    if not rl:
-        lines.append("⚪ <b>우선순위</b>: 미평가 (공식 지표 부족)")
-    cls = it.get("_cwe_class")
-    if cls:
-        lines.append(f"🏷 <b>분류</b>: {_esc(cls)}")
-    if it.get("_asset"):   # 영향 자산 유형(코드 매핑) — "우리 환경에 해당?" 빠른 판단
-        asset_line = f"\U0001f5a5\ufe0f <b>영향 자산</b>: {_esc(it['_asset'])}"
-        if _is_external(it):
-            asset_line += "  \U0001f310<i>인터넷 노출 시 우선 확인</i>"
-        lines.append(asset_line)
-    # 상태: 개별 아이콘으로 한눈에(🔴 실제 악용 / 💀 랜섬웨어 / 🧨 PoC 언급(미확인))
-    badges = []
-    if _is_kev(it):
-        badges.append("\U0001f534 실제 악용(KEV)")
-    if it.get("_ransomware"):
-        badges.append("\U0001f480 랜섬웨어 사용")
-    if _has_poc(it):
-        badges.append("\U0001f9e8 PoC 언급(미확인)")
-    if badges:
-        added = f"  (등록 {it['_kev_added']})" if it.get("_kev_added") else ""
-        lines.append("\U0001f6a8 <b>상태</b>: " + "  ·  ".join(badges) + added)
-    cve_line = _cve_line(it)
-    if cve_line:
-        lines.append("\U0001f522 <b>CVE</b>:\n" + cve_line)
-    if it.get("_cwe_top25"):
-        lines.append("\u26a0\ufe0f <b>CWE Top 25 (2024)</b> 포함")
-    if it.get("summary"):
-        lines.append(f"\U0001f4cc <b>핵심</b>: {_esc(it['summary'])}")
-    if it.get("impact_extra") and _esc(it["impact_extra"]) not in _BLANK:
-        warn = "  \u26a0\ufe0f<i>수치 미검증</i>" if it.get("_unverified_num") else ""
-        lines.append(f"\U0001f4a5 <b>영향</b>: {_esc(it['impact_extra'])}{warn}")
-    if it.get("action") and _esc(it["action"]) not in _BLANK:
-        lines.append(f"\U0001f6a8 <b>즉시 조치</b>: {_esc(it['action'])}")
-
-    # 🔬 분석 영역 (원리 → CWE → IoC → 게시일 → 출처 → ATT&CK 맨 끝)
-    ana = []
-    if it.get("principle") and _esc(it["principle"]) not in _BLANK:
-        ana.append(f"\U0001f50d <b>원리</b>: {_esc(it['principle'])}")
-    if it.get("_cwes"):
-        ana.append(f"\U0001f9ea <b>CWE</b>: {_esc(', '.join(it['_cwes']))}")
+    lines.append(f"우선순위: {rl[1]} {rl[0]} (핵심 CVE 기준)" if rl else
+                 "우선순위: 미평가 (핵심 CVE/공식 지표 미확인)")
+    if it.get("_cwe_class"):
+        lines.append("분류: " + _esc(it["_cwe_class"]))
+    detail = _cve_line(it)
+    if detail:
+        lines.extend(["", "<b>취약점 정보</b>", detail])
+    if it.get("_related_cves"):
+        lines.append("본문 관련 언급(위험도 미반영): " + _esc(", ".join(it["_related_cves"][:5])))
+    lines.append("")
+    seen = set()
+    for field, label, limit in (("summary", "📌 핵심", 220), ("principle", "🔍 원리", 180),
+                                ("impact_extra", "영향", 220), ("action", "🛠 대응", 180)):
+        value = str(it.get(field, "")).strip()
+        if value in _BLANK:
+            if field in {"summary", "action"}:
+                lines.append(f"<b>{label}</b>: 원문 확인")
+            continue
+        normalized = re.sub(r"\W+", "", value.lower())
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        # Do not silently truncate technical conditions: flag longer text.
+        if len(value) > limit:
+            value = value[:limit] + "… (원문 확인)"
+        lines.append(f"<b>{label}</b>: {_esc(value, True)}")
     ioc = clean_iocs(it.get("ioc", ""))
     if ioc:
-        ana.append(f"\U0001f9e9 <b>IoC</b>: <code>{_esc(ioc)}</code>")
-    pub = _esc(it.get("published"))
-    if pub and pub not in _BLANK:
-        ana.append(f"\U0001f5d3 <b>게시일</b>: {pub}")
-    if it.get("source_name"):
-        ana.append(f"출처: {_esc(it['source_name'])}")
+        lines.append("IoC (원문 대조 필요): <code>" + _esc(ioc[:240]) + "</code>")
+    lines.append("")
+    date_label = "KEV 등록일" if it.get("content_type") == "kev" else "게시일"
+    lines.append(f"{date_label}: {_esc(it.get('published'))} · {_esc(it.get('source_name'))}")
     if it.get("content_type") == "snippet":
-        ana.append("자료 범위: RSS 요약 (본문 추출 실패)")
-    if it.get("source"):
-        link = article_link(it["source"], it.get("source_name", ""))
-        if link:
-            ana.append(f"\U0001f517 {link}")
-    atk = _esc(it.get("attack"))
-    if atk and atk not in _BLANK:   # ATT&CK는 참고 정보 → 분석 맨 끝
-        ana.append(f"\U0001f3af <b>ATT&amp;CK</b>: {atk} <i>(AI 추정·미검증)</i>")
-    if ana:
-        lines.append("\n\U0001f52c <b>분석</b>")
-        lines.extend(ana)
+        lines.append("자료 범위: RSS 요약")
+    link = article_link(it.get("source", ""), it.get("source_name", ""))
+    if link:
+        lines.append("🔗 " + link)
+    lines.extend(_extra_links(it))
     return "\n".join(lines)
 
 
 def format_blocks(data, today):
-    ordered = select_news(data.get("items", []))
+    # Keep the same order as selected_keys in main; do not re-rank translated rows.
+    ordered = data.get("items", [])
     head = f"🛡 <b>보안 아침 브리핑</b> — {today} (총 {len(ordered)}건)"
-    head += f"\n실제 악용(KEV) {sum(_is_kev(it) for it in ordered)}건 · CVSS 9+ {sum(_max_score(it) >= 9 for it in ordered)}건"
+    head += f"\n핵심 CVE KEV 등재 기사 {sum(_is_kev(it) for it in ordered)}건 · CVSS 9+ {sum(_max_score(it) >= 9 for it in ordered)}건"
     head += "\n정렬: KEV → CVSS 9+ → 종합 우선순위 → 기타"
     blocks = [head] + [_item_block(i, it) for i, it in enumerate(ordered)]
-    model = _esc(LAST_SUCCESS_MODEL["name"] or "미확인")
-    blocks.append(f"ℹ️ AI 모델: {model}\n"
-                  "공식 지표 출처: CISA / NVD API(평가기관 별도 표기) / FIRST. "
-                  "우선순위는 자체 기준이며 실제 환경 위험도와 다릅니다. "
-                  "기사에 등장한 CVE를 연결한 것으로 모든 CVE가 기사 사건의 직접 원인이라는 뜻은 아닙니다. "
-                  "AI 요약·원리·조치는 원문 대조 필요. PoC 공개 여부 미확인. 영향 제품은 대표 항목이며 전체 적용 조건은 공식 자료 확인.")
+    blocks.append(f"ℹ️ AI 모델: {_esc(LAST_SUCCESS_MODEL['name'] or '미확인')}\n"
+                  "CISA / NVD / FIRST 공식 지표. 기사별 핵심 CVE는 보수적 제목·별칭 규칙으로 연결한 후보이며 사건의 직접 원인이나 피해 사실을 보장하지 않습니다. "
+                  "EPSS는 향후 30일 악용 확률 예측, KEV 미등재는 악용 없음이 아닙니다. AI 요약·영향·대응 및 제품 적용 조건은 원문 대조 필요.")
     return blocks
 
 
 def fallback_blocks(items, today):
-    blocks = [f"\U0001f6e1\ufe0f <b>보안 아침 브리핑</b> \u2014 {today}\n"
-              f"\u26a0\ufe0f <b>요약 서비스(Gemini) 한도/오류</b> \u2014 제목·공식수치·링크만 제공"]
-    # CVE 있는 항목 위주로 최소 정보
-    shown = 0
-    body = []
-    for it in select_news(items):
-        if shown >= MAX_ITEMS:
-            break
-        recs = it.get("_cve_recs", [])
-        line = [f"\u2022 <b>{_esc(it.get('title'))}</b>"]
-        rl = risk_level(it)
-        line.append(f"우선순위: {rl[0] if rl else '미평가'}")
-        if it.get("content"):
-            line.append("원문 발췌: " + _esc(it["content"][:400]))
-        line.append("출처: " + _esc(it.get("source", "")))
-        detail = _cve_line(it)
-        if detail:
-            line.append(detail)
-        if it.get("link"):
-            link = article_link(it["link"], it.get("source", ""))
-            if link:
-                line.append(f"  \U0001f517 {link}")
-        body.append("\n".join(line))
-        shown += 1
-    blocks.extend(body or ["표시할 항목이 없습니다."])
+    blocks = [f"🛡 <b>보안 아침 브리핑</b> — {today}\nAI 요약 불가 — 원본 정보 제공"]
+    for i, it in enumerate(items):
+        out = dict(it, source=it.get("link", ""), source_name=it.get("source", ""),
+                   summary=(it.get("content", "") or it.get("summary", ""))[:220])
+        blocks.append(_item_block(i, out))
     return blocks
 
 
@@ -1504,8 +1544,8 @@ def main():
     rss = enrich_with_body(collect_rss_candidates())
     items = dedup_candidates(rss + kev_items)
     enrich_cve_facts(items, kev_meta)
-    items = select_news([it for it in items if news_key(it) not in history])
-    selected_keys = [news_key(it) for it in items]
+    items = select_news(group_related_news([it for it in items if news_key(it) not in history]))
+    selected_keys = [[news_key(it)] + [ref["key"] for ref in it.get("_related_articles", [])] for it in items]
     if items:
         raw = summarize(items)
         data = parse_digest(raw)
@@ -1537,10 +1577,10 @@ def main():
     if not COLLECTION["rss_ok"] and not COLLECTION["kev_ok"]:
         raise RuntimeError("모든 뉴스 수집 실패 — 예비 실행 대상")
     send_telegram_blocks([blocks[0]])
-    for key, block in zip(selected_keys, blocks[1:1 + len(items)]):
+    for keys, block in zip(selected_keys, blocks[1:1 + len(items)]):
         send_telegram_blocks([block])
         if mode == "production":
-            history[key] = today
+            history.update({key: today for key in keys})
             save_history(history)
     if blocks[1 + len(items):]:
         send_telegram_blocks(blocks[1 + len(items):])
