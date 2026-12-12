@@ -1,4 +1,4 @@
-# SecNews Digest v14 — 통합 배포 후보
+# SecNews Digest v14 — 개인용 보안 인텔리전스 자동화
 
 한국어 보안 아침 브리핑. 공개 뉴스와 CISA KEV, NVD, FIRST EPSS를 수집하고 승인된 무료 Gemini 모델로 요약합니다. Python이 기사 ID, 원본 링크 및 공식 지표를 연결합니다.
 
