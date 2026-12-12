@@ -763,12 +763,30 @@ def summarize(items):
                 raw = _call_gemini(model, payload)
                 data = parse_digest(raw)
 
+                allowed_keys = {
+                    "title", "severity", "category",
+                    "summary", "action", "impact_extra",
+                    "principle", "ioc", "attack",
+                    "published", "source"
+                }
+
                 if (
                     isinstance(data, dict)
+                    and set(data).issubset({"tldr", "items"})
+                    and isinstance(data.get("tldr", ""), str)
+                    and len(data.get("tldr", "")) <= 1000
                     and isinstance(data.get("items"), list)
-                    and data["items"]
+                    and 1 <= len(data["items"]) <= MAX_ITEMS
                     and all(
                         isinstance(item, dict)
+                        and set(item).issubset(allowed_keys)
+                        and all(
+                            isinstance(value, str)
+                            and len(value) <= 1500
+                            for value in item.values()
+                        )
+                        and bool(item.get("title", "").strip())
+                        and bool(item.get("summary", "").strip())
                         for item in data["items"]
                     )
                 ):
