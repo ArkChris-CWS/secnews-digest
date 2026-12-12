@@ -76,10 +76,11 @@ MAX_CVE_PER_ITEM = 3       # 한 항목에 표시할 대표 CVE 수
 DEDUP_RATIO = 0.82
 
 # 무료 Gemini 모델 허용 목록 및 호출 우선순위
-# 공식 무료 API 정책 확인: 2026-12-12
+# 공식 무료 API 정책 확인
 FALLBACK_MODELS = [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
 ]
 
