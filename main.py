@@ -86,13 +86,6 @@ FALLBACK_MODELS = [
 # 이번 실행에서 실제 요약에 성공한 모델명을 기록(로그 + 브리핑 하단 표기용)
 LAST_SUCCESS_MODEL = {"name": None}
 
-MODEL_LIST_API = "https://generativelanguage.googleapis.com/v1beta/models"
-MODEL_CACHE_FILE = "gemini_model_cache.json"
-MODEL_CACHE_TTL = 24 * 3600
-# 자동감지에서 제외할 비-텍스트/실험용 계열(잘못 고르면 그날 요약이 통째로 실패할 수 있음)
-MODEL_EXCLUDE = ("embed", "aqa", "tts", "image", "vision", "live", "audio",
-                  "video", "robotics", "computer-use", "nano-banana", "imagen",
-                  "veo", "preview", "exp", "thinking")
 MAX_RETRIES_503 = 2        # 503/타임아웃만 짧게 재시도(429는 재시도 안 함)
 RETRYABLE_STATUS = (500, 502, 503, 504)   # 429 제외!
 
@@ -354,44 +347,6 @@ def _save_cache(d, path=NVD_CACHE_FILE):
             json.dump({"_ts": time.time(), "data": d}, f)
     except Exception:
         pass
-
-
-def _model_version_key(model_id):
-    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model_id)
-    return (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
-
-
-def discover_latest_flash_models():
-    """
-    Gemini ListModels API로 현재 계정에서 실제 쓸 수 있는 Flash 계열 중
-    최신 버전을 자동 선정(일반형 1개 + Lite형 1개). 매일 1회만 조회(24h 캐시).
-    실패하면 빈 리스트 → FALLBACK_MODELS만 사용되므로 항상 안전.
-    """
-    cached = _load_cache(MODEL_CACHE_FILE, MODEL_CACHE_TTL).get("models")
-    if cached is not None:
-        return cached
-    found = []
-    try:
-        r = requests.get(MODEL_LIST_API, params={"key": os.environ["GEMINI_API_KEY"]}, timeout=15)
-        if r.status_code == 200:
-            best = {}   # "flash"/"lite" -> (버전튜플, 모델id)
-            for m in r.json().get("models", []):
-                mid = m.get("name", "").replace("models/", "")
-                if "flash" not in mid or any(x in mid for x in MODEL_EXCLUDE):
-                    continue
-                if "generateContent" not in m.get("supportedGenerationMethods", []):
-                    continue
-                kind = "lite" if "lite" in mid else "flash"
-                v = _model_version_key(mid)
-                if kind not in best or v > best[kind][0]:
-                    best[kind] = (v, mid)
-            found = [best[k][1] for k in ("flash", "lite") if k in best]
-            print(f"모델 자동감지: {found or '해당 없음(폴백 사용)'}")
-    except Exception as ex:
-        print(f"모델 자동감지 실패({ex}) → 폴백 리스트 사용")
-    _save_cache({"models": found}, MODEL_CACHE_FILE)
-    return found
-
 
 def get_gemini_model_list():
     """무료 지원이 확인된 모델만 우선순위에 따라 호출한다."""
