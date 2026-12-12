@@ -349,14 +349,137 @@ def _save_cache(d, path=NVD_CACHE_FILE):
     except Exception:
         pass
 
+# ── Gemini 모델 갱신 감지 ──────────────────────────────
+
+def _gemini_version(model_id):
+    match = re.match(r"^gemini-(\d+)(?:\.(\d+))?-", model_id)
+
+    if not match:
+        return (0, 0)
+
+    return (
+        int(match.group(1)),
+        int(match.group(2) or 0)
+    )
+
+
+def check_gemini_updates(approved_models):
+    """신규 모델을 탐지하되 자동 호출하지 않는다."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+
+    if not api_key:
+        return
+
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+
+    headers = {
+        "x-goog-api-key": api_key,
+        "Accept": "application/json",
+    }
+
+    params = {"pageSize": 1000}
+    discovered = set()
+
+    try:
+        for _ in range(3):
+            response = requests.get(
+                url,
+                headers=headers,
+                params=params,
+                timeout=(5, 10),
+                allow_redirects=False,
+            )
+
+            if response.status_code != 200:
+                print(
+                    f"모델 목록 조회 실패: HTTP {response.status_code}"
+                )
+                return
+
+            data = response.json()
+
+            for model in data.get("models", []):
+                name = model.get("name", "").removeprefix("models/")
+
+                if not re.fullmatch(
+                    r"gemini-[0-9][a-z0-9.-]{1,80}", name
+                ):
+                    continue
+
+                methods = model.get("supportedGenerationMethods", [])
+
+                if "generateContent" not in methods:
+                    continue
+
+                discovered.add(name)
+
+            next_token = data.get("nextPageToken")
+
+            if not next_token:
+                break
+
+            params["pageToken"] = next_token
+
+        else:
+            print("모델 목록 일부만 조회됨")
+            return
+
+        newest_approved = max(
+            (_gemini_version(m) for m in approved_models),
+            default=(0, 0)
+        )
+
+        candidates = sorted(
+            (
+                m for m in discovered
+                if m not in approved_models
+                and _gemini_version(m) >= newest_approved
+            ),
+            key=_gemini_version,
+            reverse=True,
+        )
+
+        if candidates:
+            print(
+                "Gemini 미검토 모델 후보: "
+                + ", ".join(candidates[:10])
+            )
+            print(
+                "무료 정책 및 텍스트 요약 지원 확인 필요"
+            )
+        else:
+            print("Gemini 신규 버전 후보 없음")
+
+        missing = [
+            m for m in approved_models
+            if m not in discovered
+        ]
+
+        if missing:
+            print(
+                "현재 API 목록에서 확인되지 않은 모델: "
+                + ", ".join(missing)
+            )
+
+    except (
+        requests.exceptions.RequestException,
+        ValueError,
+        TypeError,
+        AttributeError,
+        KeyError,
+    ):
+        print("Gemini 모델 갱신 확인 실패 — 기존 목록 유지")
+
+
 def get_gemini_model_list():
-    """무료 지원이 확인된 모델만 우선순위에 따라 호출한다."""
+    """검증된 무료 모델만 우선순위에 따라 호출한다."""
     models = list(dict.fromkeys(FALLBACK_MODELS))
+
+    check_gemini_updates(models)
 
     print(f"Gemini 무료 모델 호출 순서: {models}")
 
     return models
-
 
 def nvd_lookup(cve, cache):
     if cve in cache:
