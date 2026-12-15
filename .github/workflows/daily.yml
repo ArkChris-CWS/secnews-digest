@@ -30,7 +30,7 @@ jobs:
           python -m unittest discover -s tests -v
       - name: Restore public news fingerprint history
         if: github.ref == 'refs/heads/main'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .secnews-state/history.json
           key: secnews-history-v14-${{ github.run_id }}-${{ github.run_attempt }}
@@ -44,7 +44,7 @@ jobs:
         run: python main.py
       - name: Save confirmed deliveries
         if: always() && github.ref == 'refs/heads/main' && hashFiles('.secnews-state/history.json') != ''
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .secnews-state/history.json
           key: secnews-history-v14-${{ github.run_id }}-${{ github.run_attempt }}
