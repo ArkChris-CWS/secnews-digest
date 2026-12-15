@@ -1,9 +1,11 @@
 name: security-morning-digest
 on:
   schedule:
-    - cron: '40 21 * * *' # 06:40 KST
-    - cron: '40 22 * * *' # 07:40 KST recovery
-    - cron: '40 23 * * *' # 08:40 KST recovery
+    - cron: '37 21 * * *' # 06:37 KST
+    - cron: '53 21 * * *' # 06:53 KST recovery
+    - cron: '17 22 * * *' # 07:17 KST recovery
+    - cron: '43 22 * * *' # 07:43 KST recovery
+    - cron: '23 23 * * *' # 08:23 KST recovery
   workflow_dispatch: {}
 permissions:
   contents: read
