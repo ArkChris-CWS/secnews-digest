@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""보안 아침 브리핑 봇 — v14 개발판.
+"""보안 아침 브리핑 봇 — v15 개선 후보.
 커밋 f6af989 기반: 수집 주소, 위험도 선별, CVE별 공식 정보 표시 개선.
 기사 ID 연결, 링크 검사, 안전한 외부 요청, 출력 검증 및 오류 로그 보호.
 발송 이력, 예비 스케줄, 개발용 테스트 모드 포함. 실제 운영 검증은 배포 전 필요.
@@ -70,6 +70,7 @@ COLLECTION = {"rss_ok": 0, "rss_fail": 0, "kev_ok": False, "rejected": 0}
 STATE_PATH = Path(".secnews-state/history.json")
 STATE_DAYS = 30
 
+AI_FALLBACK_AT = datetime.time(7, 40)  # 예약 실행: 이 시각 전 AI 실패는 다음 실행에서 재시도
 MAX_RETRIES_503 = 2        # 503/타임아웃만 짧게 재시도(429는 재시도 안 함)
 RETRYABLE_STATUS = (500, 502, 503, 504)   # 429 제외!
 
@@ -344,6 +345,38 @@ def fetch_article_text(url: str, source: str):
     return final, None
 
 
+# Editorial relevance is a heuristic, not a vulnerability score.
+_TECH_NEWS = re.compile(
+    r"취약점|제로데이|인증\s*우회|권한\s*상승|원격\s*코드|악성코드|랜섬웨어|피싱|침해|유출|해킹|공격|보안\s*(?:업데이트|패치|권고)|"
+    r"\b(?:vulnerabilit\w*|flaws?|zero[- ]day|exploits?|exploited|exploiting|exploitation|malware|ransomware|phishing|breach\w*|cyberattacks?|backdoors?|botnets?|credential theft|security patches?|security updates?|RCE|XSS|SSRF|SQL injection|privilege escalation)\b", re.I)
+_PROMOTION = re.compile(
+    r"파트너스?\s*데이|산업안전\s*관제|경호보안학과|학술\s*워크숍|전시회|업무협약|파트너십|"
+    r"\b(?:partner day|partners day|sponsored content|press release|award ceremony|industry safety|partner conference)\b", re.I)
+_NONSECURITY_ISSUE = re.compile(r"\b(?:bluetooth|performance issues?|freezes?|printer issues?)\b|블루투스|성능\s*저하", re.I)
+_DIRECT_THREAT = re.compile(r"취약점|악성코드|랜섬웨어|피싱|침해|유출|해킹|공격|\b(?:flaws?|vulnerabilit\w*|exploits?|exploitation|malware|breach\w*|ransomware|phishing|cyberattacks?)\b", re.I)
+_OFFICIAL_SOURCES = {"CISA Advisories", "KISA 보안공지", "CISA KEV (실제 악용중)"}
+
+
+def editorial_excluded(item):
+    if item.get("source") in _OFFICIAL_SOURCES or item.get("content_type") == "kev":
+        return False
+    title = item.get("title", "")
+    if _PROMOTION.search(title) and not _DIRECT_THREAT.search(title):
+        return True
+    return bool(_NONSECURITY_ISSUE.search(title) and not _DIRECT_THREAT.search(title))
+
+
+def editorial_score(item):
+    if item.get("source_name", item.get("source")) == "PortSwigger Research":
+        return 3
+    title = item.get("title", "")
+    if _DIRECT_THREAT.search(title):
+        return 2
+    if _TECH_NEWS.search(title) or item.get("source") in _OFFICIAL_SOURCES:
+        return 1
+    return 0
+
+
 def collect_rss_candidates():
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=HOURS)
     cands, ok, fail, skip = [], [], [], []
@@ -384,10 +417,12 @@ def collect_rss_candidates():
         print("RSS 실패(검증 소스):", " | ".join(fail))
     if skip:
         print("RSS 스킵(미검증):", " | ".join(skip))
-    cands.sort(key=lambda x: x["dt"], reverse=True)
+    cands.sort(key=lambda x: (editorial_score(x), x["dt"]), reverse=True)
     # Balance sources before fetching article bodies; avoid one busy feed monopolizing the list.
     chosen, counts = [], {}
     for item in dedup_candidates(cands):
+        if editorial_excluded(item):
+            continue
         src = item["source"]
         if counts.get(src, 0) >= MAX_PER_SOURCE:
             continue
@@ -464,6 +499,7 @@ def fetch_kev():
         cid = v.get("cveID", "").upper()
         meta[cid] = {
             "added": v.get("dateAdded", ""),
+            "official_text": " ".join(str(v.get(k, "")) for k in ("vendorProject", "product", "vulnerabilityName", "shortDescription")),
             "ransomware": (v.get("knownRansomwareCampaignUse", "Unknown") or "").lower() == "known",
         }
     cutoff = (datetime.datetime.now(KST).date() - datetime.timedelta(days=2)).isoformat()
@@ -653,6 +689,7 @@ def nvd_lookup(cve, cache):
         if not obj or obj.get("vulnStatus", "").lower() == "rejected":
             return None
         result = {"in_nvd": True, "score": None, "severity": "", "cwe": "", "product": "", "version": ""}
+        result["official_description"] = " ".join(d.get("value", "") for d in obj.get("descriptions", []) if d.get("lang") == "en")[:4000]
         metrics = obj.get("metrics", {})
         for mk in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
             # Version first, then primary assessment, then deterministic source ordering.
@@ -733,6 +770,90 @@ _VULN_HEADLINE = re.compile(
 _UNCERTAIN = re.compile(r"\b(?:unconfirmed|unclear|unknown|unrelated|not linked|not confirmed|no evidence|whether|possibly|suspected|may be|speculat\w*)\b|미확인|불명확|확인되지|관련\s*없|추측", re.I)
 
 
+_BINDING = re.compile(
+    r"\b(?:exploits?|exploited|exploiting|tracked as|identified as|designated as|assigned|known as)\s+(?:the\s+)?(?:\(?\s*)CVE-\d{4}-\d{4,}\b|"
+    r"\bCVE-\d{4}-\d{4,}\s+(?:is|affects|allows)\b|(?:취약점|결함)\s*\(\s*CVE-\d{4}-\d{4,}\s*\)", re.I)
+_OTHER_CONTEXT = re.compile(r"\b(?:another|other|unrelated|previous|previously disclosed|different|separate|not caused|not exploited|not exploiting)\b|다른\s*취약점|별개|관련\s*없", re.I)
+_TERM = re.compile(r"[A-Za-z][A-Za-z0-9.+-]*|[가-힣]{2,}")
+_GENERIC_TERMS = set("the a an in on of to with and for from by is are was were as has have new newly critical high security remote code execution vulnerability vulnerabilities flaw flaws bug bugs exploit exploits exploited exploiting exploitation attack attacks attackers hacker hackers threat actors worm worms malware self-spreading spreading servers server product products system systems software patch patched update updates microsoft windows company researchers research reports reported report users targeting infect automate automated automation known latest CVE RCE application applications service services platform platforms tool tools user users flaw issue issues vulnerability version versions affected component components authentication bypass remote local access public network networks arbitrary attacker credentials credential command commands data information disclosure denial unauthorized allows allow exploitability critical advisory advisories internet open source release releases fix fixes impact impacts".lower().split()) | {"취약점", "결함", "공격", "악용", "보안", "신규", "제품", "원격", "코드", "실행", "발견", "공개", "확인", "시스템", "서버", "업데이트", "권고", "대상"}
+
+
+def _specific_terms(text):
+    return {t.lower().strip('.+-') for t in _TERM.findall(text or "")
+            if len(t.strip('.+-')) >= 3 and t.lower().strip('.+-') not in _GENERIC_TERMS
+            and not t.lower().startswith('cve-')}
+
+
+def lead_cves(item):
+    """Candidate only: require explicit early association, one CVE and a title anchor."""
+    title = item.get("title", "")
+    if _UNCERTAIN.search(title) or "?" in title or not _VULN_HEADLINE.search(title):
+        return set()
+    lead = (item.get("content", "") or "")[:1200]
+    sentences = [v.strip() for v in re.split(r"(?<=[.!?])\s+|\n+", lead) if v.strip()][:3]
+    ids = {c.upper() for c in CVE_RE.findall(" ".join(sentences))}
+    if len(ids) != 1:
+        return set()
+    terms = _specific_terms(title)
+    for i, sentence in enumerate(sentences):
+        if _UNCERTAIN.search(sentence) or _OTHER_CONTEXT.search(sentence) or not _BINDING.search(sentence):
+            continue
+        if terms & _specific_terms(sentence):
+            return ids
+        # The preceding sentence must identify the same title-specific product and flaw.
+        # The current sentence must explicitly describe exploitation of the CVE.
+        if i and re.search(r"\b(?:exploits?|exploiting|exploited)\s+(?:\(?\s*)CVE-", sentence, re.I):
+            previous = sentences[i-1]
+            if (terms & _specific_terms(previous) and _VULN_HEADLINE.search(previous)
+                    and not _UNCERTAIN.search(previous) and not _OTHER_CONTEXT.search(previous)):
+                return ids
+    return set()
+
+
+def official_notice_cves(item):
+    """KISA update advisories may list several explicitly named vulnerabilities."""
+    title = item.get("title", "")
+    if (item.get("source") != "KISA 보안공지" or _UNCERTAIN.search(title)
+            or not re.search(r"보안\s*(?:업데이트|패치|권고)|취약점", title)):
+        return set()
+    terms = _specific_terms(title)
+    found = set()
+    for line in (item.get("content", "") or "")[:ARTICLE_CHARS].splitlines():
+        if _UNCERTAIN.search(line) or _OTHER_CONTEXT.search(line) or not (terms & _specific_terms(line)):
+            continue
+        for match in re.finditer(r"(?:취약점|결함)\s*\(\s*(CVE-\d{4}-\d{4,})\s*\)", line, re.I):
+            found.add(match.group(1).upper())
+    return found
+
+
+def extra_primary_candidates(item):
+    return lead_cves(item) | official_notice_cves(item)
+
+
+def _official_anchor(item, cve, cache, kev_meta):
+    nv = cache.get(cve) or {}
+    kev = kev_meta.get(cve) or {}
+    if not nv.get("in_nvd") and cve not in kev_meta:
+        return False
+    official = " ".join((nv.get("product", ""), nv.get("official_description", ""),
+                         " ".join(p[0] for p in nv.get("product_pairs", []) if p), kev.get("official_text", "")))
+    title_terms = _specific_terms(item.get("title", ""))
+    official_terms = _specific_terms(official)
+    if title_terms & official_terms:
+        return True
+    # An article may use a nickname in the headline and the actual product in
+    # the lead. Require both the nickname and official product in the same
+    # explicit CVE association sentence, not an unrelated body mention.
+    if cve in lead_cves(item):
+        for sentence in re.split(r"(?<=[.!?])\s+|\n+", (item.get("content", "") or "")[:1200])[:3]:
+            terms = _specific_terms(sentence)
+            if (cve in sentence.upper() and _BINDING.search(sentence)
+                    and not _UNCERTAIN.search(sentence) and not _OTHER_CONTEXT.search(sentence)
+                    and title_terms & terms and official_terms & terms):
+                return True
+    return False
+
+
 def primary_cves(item):
     title = item.get("title", "")
     direct = {c.upper() for c in CVE_RE.findall(title)}
@@ -759,7 +880,7 @@ def primary_cves(item):
 def enrich_cve_facts(items, kev_meta):
     per_item, all_cves = [], set()
     for it in items:
-        title_ids = primary_cves(it)
+        title_ids = primary_cves(it) | extra_primary_candidates(it)
         found = sorted(title_ids | set(CVE_RE.findall((it.get("title", "") + " " + it.get("content", "")).upper())),
                        key=lambda c: (c not in title_ids, c not in kev_meta, c))
         per_item.append(found)
@@ -773,7 +894,7 @@ def enrich_cve_facts(items, kev_meta):
     epss = epss_lookup_bulk(all_cves)
     cache = _load_cache()
     cache = {k: v for k, v in cache.items() if isinstance(v, dict) and v.get("in_nvd") is True}
-    title_ids = set().union(*(primary_cves(it) for it in items))
+    title_ids = set().union(*(primary_cves(it) | extra_primary_candidates(it) for it in items))
     miss = sorted(all_cves - cache.keys(), key=lambda c: (c not in title_ids, c not in kev_meta, c))
     deadline = time.monotonic() + NVD_BUDGET
     queried = 0
@@ -789,7 +910,7 @@ def enrich_cve_facts(items, kev_meta):
         print(f"NVD 조회 예산 제한: {queried}/{len(miss)}; 미조회 점수는 미확인")
 
     for it, cves in zip(items, per_item):
-        primary = primary_cves(it)
+        primary = primary_cves(it) | {c for c in extra_primary_candidates(it) if _official_anchor(it, c, cache, kev_meta)}
         it["_related_cves"] = sorted(set(cves) - primary)
         cves = [c for c in cves if c in primary]
         total_cves = len(cves)
@@ -993,6 +1114,39 @@ def _call_gemini(model, payload, read_timeout=60):
     return result
 
 
+def _retry_small_batches(model, rows, deadline):
+    """One bounded retry for malformed full-batch output, preserving article IDs."""
+    size = max(1, (len(rows) + 1) // 2)
+    chunks = [rows[i:i + size] for i in range(0, len(rows), size)]
+    collected = []
+    for i, chunk in enumerate(chunks):
+        remaining = deadline - time.monotonic()
+        allowance = remaining / (len(chunks) - i)
+        if allowance < 15:
+            print(f"[{model}] 소분 재시도 시간 부족")
+            return None
+        try:
+            raw = _call_gemini(model, json.dumps(chunk, ensure_ascii=False),
+                               read_timeout=min(60, allowance - 5))
+        except GeminiAPIError as exc:
+            if exc.status == 401:
+                raise
+            print(f"[{model}] 소분 호출 HTTP {exc.status}")
+            return None
+        except (requests.exceptions.RequestException, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+            print(f"[{model}] 소분 호출 실패")
+            return None
+        data = parse_digest(raw)
+        if not valid_digest(data, {row["article_id"] for row in chunk}):
+            print(f"[{model}] 소분 JSON 검증 실패")
+            return None
+        collected.extend(data["items"])
+    combined = {"tldr": "", "items": collected}
+    if valid_digest(combined, {row["article_id"] for row in rows}):
+        return json.dumps(combined, ensure_ascii=False)
+    return None
+
+
 def summarize(items):
     LAST_SUCCESS_MODEL["name"] = None
 
@@ -1052,7 +1206,12 @@ def summarize(items):
                     print(f"[{model}] 요약 성공")
                     return raw
 
-                print(f"[{model}] JSON 검증 실패")
+                print(f"[{model}] JSON 검증 실패 → 소분 재시도")
+                recovered = _retry_small_batches(model, slim, min(total_deadline, model_deadline))
+                if recovered:
+                    LAST_SUCCESS_MODEL["name"] = model
+                    print(f"[{model}] 소분 요약 성공")
+                    return recovered
                 break
 
             except GeminiAPIError as e:
@@ -1256,7 +1415,7 @@ def rank_key(it):
     level = risk_level(it)
     return (-int(_is_kev(it)), -int(_max_score(it) >= 9),
             -(level[2] if level else -1), -_max_score(it),
-            -int(it.get("source_name", it.get("source")) == "PortSwigger Research"))
+            -editorial_score(it))
 
 
 def select_news(items):
@@ -1436,16 +1595,32 @@ def format_blocks(data, today):
     head += "\n정렬: KEV → CVSS 9+ → 종합 우선순위 → 기타"
     blocks = [head] + [_item_block(i, it) for i, it in enumerate(ordered)]
     blocks.append(f"ℹ️ AI 모델: {_esc(LAST_SUCCESS_MODEL['name'] or '미확인')}\n"
-                  "CISA / NVD / FIRST 공식 지표. 기사별 핵심 CVE는 보수적 제목·별칭 규칙으로 연결한 후보이며 사건의 직접 원인이나 피해 사실을 보장하지 않습니다. "
+                  "CISA / NVD / FIRST 공식 지표. 기사별 핵심 CVE는 제목·별칭 또는 공식 자료와 대조한 본문 규칙으로 연결한 후보이며 사건의 직접 원인이나 피해 사실을 보장하지 않습니다. "
                   "EPSS는 향후 30일 악용 확률 예측, KEV 미등재는 악용 없음이 아닙니다. AI 요약·영향·대응 및 제품 적용 조건은 원문 대조 필요.")
     return blocks
 
 
+def fallback_excerpt(text, limit=220):
+    """Prefer complete sentences; mark truncated excerpts without inventing translation."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    tail = " … (원문 확인)"
+    budget = limit - len(tail)
+    fragment = text[:budget]
+    boundaries = list(re.finditer(r"[.!?。](?=\s|$)", fragment))
+    if boundaries and boundaries[-1].end() >= 40:
+        fragment = fragment[:boundaries[-1].end()]
+    elif " " in fragment and fragment.rfind(" ") >= 40:
+        fragment = fragment.rsplit(" ", 1)[0]
+    return fragment.rstrip() + tail
+
+
 def fallback_blocks(items, today):
-    blocks = [f"🛡 <b>보안 아침 브리핑</b> — {today}\nAI 요약 불가 — 원본 정보 제공"]
+    blocks = [f"🛡 <b>보안 아침 브리핑</b> — {today} (총 {len(items)}건)\nAI 요약 불가 — 원문 발췌 (외국어는 번역되지 않음)"]
     for i, it in enumerate(items):
         out = dict(it, source=it.get("link", ""), source_name=it.get("source", ""),
-                   summary=(it.get("content", "") or it.get("summary", ""))[:220])
+                   summary=fallback_excerpt(it.get("content", "") or it.get("summary", "")))
         blocks.append(_item_block(i, out))
     return blocks
 
@@ -1531,6 +1706,12 @@ def status_block():
             f"검증 제외 {COLLECTION['rejected']}건")
 
 
+def defer_ai_fallback(mode, now=None, event=None):
+    now = now if now is not None else datetime.datetime.now(KST)
+    event = event if event is not None else os.environ.get("GITHUB_EVENT_NAME", "")
+    return mode == "production" and event == "schedule" and now.time() < AI_FALLBACK_AT
+
+
 def main():
     today = datetime.datetime.now(KST).date().isoformat()
     mode = os.environ.get("SECNEWS_MODE", "preview")
@@ -1542,7 +1723,7 @@ def main():
         return
     kev_items, kev_meta = fetch_kev()
     rss = enrich_with_body(collect_rss_candidates())
-    items = dedup_candidates(rss + kev_items)
+    items = dedup_candidates([it for it in rss + kev_items if not editorial_excluded(it)])
     enrich_cve_facts(items, kev_meta)
     items = select_news(group_related_news([it for it in items if news_key(it) not in history]))
     selected_keys = [[news_key(it)] + [ref["key"] for ref in it.get("_related_articles", [])] for it in items]
@@ -1555,6 +1736,9 @@ def main():
             data = merge_facts(data, items)
         else:
             data = None
+        if data is None and defer_ai_fallback(mode):
+            # No send or completion marker; the next scheduled run can try again.
+            raise RuntimeError("AI 요약 실패 — 오전 예비 실행에서 재시도 (발송 안 함)")
         blocks = format_blocks(data, today) if data else fallback_blocks(items, today)
     else:
         blocks = [f"🛡 <b>보안 아침 브리핑</b> — {today}\n발송 가능한 미발송 신규 항목 없음 (수집 상태 확인)"]
