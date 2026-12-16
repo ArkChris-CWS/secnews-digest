@@ -1,8 +1,6 @@
 name: security-morning-digest
 on:
   schedule:
-    - cron: '37 21 * * *' # 06:37 KST
-    - cron: '53 21 * * *' # 06:53 KST recovery
     - cron: '17 22 * * *' # 07:17 KST recovery
     - cron: '43 22 * * *' # 07:43 KST recovery
     - cron: '23 23 * * *' # 08:23 KST recovery
